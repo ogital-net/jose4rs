@@ -600,6 +600,20 @@ impl JwtClaims {
         self.insert_claim(name.as_ref(), arr)
     }
 
+    /// Returns the named claim serialized as JSON, without serializing the
+    /// rest of the claims object.
+    ///
+    /// Returns `Ok(None)` only if the claim is absent. Any present JSON value
+    /// can be read, including `null`, which is returned as the string `"null"`.
+    ///
+    /// # Errors
+    ///
+    /// This accessor does not currently return an error: serializing a stored
+    /// JSON value is infallible.
+    pub fn json_claim(&self, name: &str) -> Result<Option<String>, InvalidJwtError> {
+        Ok(with_value!(self, |v| v.get(name).map(Writable::encode)))
+    }
+
     /// Sets or replaces a named claim with a single serialized JSON value.
     ///
     /// Accepts any JSON value, including objects, arrays, and `null`. JSON
@@ -1056,6 +1070,34 @@ mod tests {
         assert_eq!(parsed.get("verified_claims"), Some(&expected));
         assert_eq!(parsed.get("items"), Some(&items));
         assert!(parsed.get("optional").unwrap().as_null().is_some());
+    }
+
+    #[test]
+    fn test_json_claim_serializes_only_selected_value() {
+        let mut claims = JwtClaims::new();
+        let address = r#"{"country":"DE"}"#;
+        claims.set_json_claim("address", address).unwrap();
+        claims.set_json_claim("optional", "null").unwrap();
+        claims
+            .set_string_claim("email", "user@example.com")
+            .unwrap();
+
+        let parsed = JwtClaims::parse(claims.to_json()).unwrap();
+        for claims in [&claims, &parsed] {
+            assert_eq!(
+                claims.json_claim("address").unwrap().as_deref(),
+                Some(address)
+            );
+            assert_eq!(
+                claims.json_claim("optional").unwrap().as_deref(),
+                Some("null")
+            );
+            assert_eq!(
+                claims.json_claim("email").unwrap().as_deref(),
+                Some(r#""user@example.com""#)
+            );
+            assert_eq!(claims.json_claim("missing").unwrap(), None);
+        }
     }
 
     #[test]
