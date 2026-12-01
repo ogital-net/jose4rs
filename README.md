@@ -17,7 +17,7 @@ A Rust implementation of the JOSE standards — JWS ([RFC 7515]), JWE ([RFC 7516
 
 ```toml
 [dependencies]
-jose4rs = "0.8"
+jose4rs = "0.9"
 ```
 
 ## Status
@@ -91,7 +91,7 @@ Enable exactly one cryptography backend and at least one base64 feature. `--all-
 
 ```toml
 [dependencies]
-jose4rs = { version = "0.8", default-features = false, features = ["boring", "base64-simd"] }
+jose4rs = { version = "0.9", default-features = false, features = ["boring", "base64-simd"] }
 ```
 
 ### `zip` backend selection
@@ -100,7 +100,7 @@ The `zip` feature uses `flate2` with its pure-Rust `miniz_oxide` backend. To sel
 
 ```toml
 [dependencies]
-jose4rs = { version = "0.8", features = ["zip"] }
+jose4rs = { version = "0.9", features = ["zip"] }
 flate2 = { version = "1", features = ["zlib-rs"] }  # or "zlib-ng", "zlib", ...
 ```
 
