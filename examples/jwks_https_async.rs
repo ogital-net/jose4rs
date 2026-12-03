@@ -13,7 +13,6 @@
 //! `tokio::main` is used purely as a runtime; the application code under test
 //! (`AsyncHttpsJwks`, `select_verification_key`) is runtime-agnostic.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use jose4rs::error::JoseError;
@@ -29,6 +28,7 @@ const JWKS_BODY: &str = r#"{"keys":[
 ]}"#;
 
 /// Adapts an async `reqwest::Client` to the [`AsyncJwksFetcher`] trait.
+#[derive(Clone)]
 struct ReqwestAsyncFetcher(reqwest::Client);
 
 impl AsyncJwksFetcher for ReqwestAsyncFetcher {
@@ -112,8 +112,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("JWKS endpoint: {verify_uri}");
 
     let client = build_async_client();
-    let fetcher: Arc<dyn AsyncJwksFetcher> = Arc::new(ReqwestAsyncFetcher(client));
-    let jwks = AsyncHttpsJwks::new(&verify_uri, fetcher);
+    let jwks = AsyncHttpsJwks::new(&verify_uri, ReqwestAsyncFetcher(client));
 
     // ---- 1. Cache lifecycle ------------------------------------------------
 

@@ -40,6 +40,7 @@ pub type FetchFuture<'a> = std::pin::Pin<
 /// ```ignore
 /// # use jose4rs::jwk::{AsyncJwksFetcher, FetchFuture, FetchResponse};
 /// # use jose4rs::error::JoseError;
+/// #[derive(Clone)]
 /// struct MyFetcher { client: reqwest::Client }
 /// impl AsyncJwksFetcher for MyFetcher {
 ///     fn fetch<'a>(&'a self, url: &'a str) -> FetchFuture<'a> {
@@ -62,17 +63,25 @@ pub trait AsyncJwksFetcher: Send + Sync {
     fn fetch<'a>(&'a self, url: &'a str) -> FetchFuture<'a>;
 }
 
+impl<F: AsyncJwksFetcher + ?Sized> AsyncJwksFetcher for Arc<F> {
+    fn fetch<'a>(&'a self, url: &'a str) -> FetchFuture<'a> {
+        (**self).fetch(url)
+    }
+}
+
 /// A caching async JWKS fetcher.
 ///
-/// Cheap to clone (state is shared). Concurrent stale reads share one refresh;
-/// subsequent readers reuse the refreshed entry.
-pub struct AsyncHttpsJwks {
+/// Clones share cache state and clone the fetcher, so the fetcher should be
+/// cheap to clone. Pass it by value, or use `Arc<dyn AsyncJwksFetcher>` to erase
+/// its type. Concurrent stale reads share one refresh.
+#[derive(Clone)]
+pub struct AsyncHttpsJwks<F: AsyncJwksFetcher + Clone = Arc<dyn AsyncJwksFetcher>> {
     url: String,
-    fetcher: Arc<dyn AsyncJwksFetcher>,
+    fetcher: F,
     state: Arc<AsyncShared>,
 }
 
-impl std::fmt::Debug for AsyncHttpsJwks {
+impl<F: AsyncJwksFetcher + Clone> std::fmt::Debug for AsyncHttpsJwks<F> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AsyncHttpsJwks")
             .field("url", &self.url)
@@ -111,9 +120,9 @@ impl AsyncCache {
     }
 }
 
-impl AsyncHttpsJwks {
+impl<F: AsyncJwksFetcher + Clone> AsyncHttpsJwks<F> {
     /// Creates a caching async fetcher for `url` using `fetcher` for transport.
-    pub fn new(url: impl Into<String>, fetcher: Arc<dyn AsyncJwksFetcher>) -> Self {
+    pub fn new(url: impl Into<String>, fetcher: F) -> Self {
         Self {
             url: url.into(),
             fetcher,
@@ -446,16 +455,6 @@ impl AsyncHttpsJwks {
     }
 }
 
-impl Clone for AsyncHttpsJwks {
-    fn clone(&self) -> Self {
-        Self {
-            url: self.url.clone(),
-            fetcher: self.fetcher.clone(),
-            state: self.state.clone(),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -529,17 +528,27 @@ mod tests {
 
     #[test]
     fn test_async_fetch_and_cache_hit() {
-        let fetcher = Arc::new(MockAsyncFetcher {
+        #[derive(Clone)]
+        struct BorrowedFetcher<'a>(&'a MockAsyncFetcher);
+
+        impl AsyncJwksFetcher for BorrowedFetcher<'_> {
+            fn fetch<'a>(&'a self, url: &'a str) -> FetchFuture<'a> {
+                self.0.fetch(url)
+            }
+        }
+
+        let fetcher = MockAsyncFetcher {
             calls: AtomicUsize::new(0),
-        });
-        let jwks = AsyncHttpsJwks::new("https://example.com/jwks", fetcher.clone());
+        };
+        let jwks = AsyncHttpsJwks::new("https://example.com/jwks", BorrowedFetcher(&fetcher));
+        let cloned = jwks.clone();
 
         let keys = block_on(jwks.keys()).unwrap();
         assert_eq!(keys.len(), 1);
         assert_eq!(fetcher.calls.load(Ordering::SeqCst), 1);
 
         // Fresh cache: no second fetch.
-        let keys = block_on(jwks.keys()).unwrap();
+        let keys = block_on(cloned.keys()).unwrap();
         assert_eq!(keys.len(), 1);
         assert_eq!(fetcher.calls.load(Ordering::SeqCst), 1);
 

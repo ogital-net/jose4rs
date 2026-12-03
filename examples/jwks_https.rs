@@ -13,7 +13,6 @@
 //!
 //! Run with `cargo run --example jwks_https --features jwks-https`.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use jose4rs::error::JoseError;
@@ -29,6 +28,7 @@ const JWKS_BODY: &str = r#"{"keys":[
 ]}"#;
 
 /// Adapts a blocking `reqwest::Client` to the [`JwksFetcher`] trait.
+#[derive(Clone)]
 struct ReqwestFetcher(reqwest::blocking::Client);
 
 impl JwksFetcher for ReqwestFetcher {
@@ -118,8 +118,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let verify_uri = format!("{}/jwks", server.uri());
     let client = build_blocking_client();
-    let fetcher: Arc<dyn JwksFetcher> = Arc::new(ReqwestFetcher(client));
-    let jwks = HttpsJwks::new(&verify_uri, fetcher);
+    let jwks = HttpsJwks::new(&verify_uri, ReqwestFetcher(client));
 
     println!("JWKS endpoint: {verify_uri}");
 

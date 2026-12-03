@@ -107,17 +107,25 @@ pub trait JwksFetcher: Send + Sync {
     fn fetch(&self, url: &str) -> Result<FetchResponse, JoseError>;
 }
 
+impl<F: JwksFetcher + ?Sized> JwksFetcher for Arc<F> {
+    fn fetch(&self, url: &str) -> Result<FetchResponse, JoseError> {
+        (**self).fetch(url)
+    }
+}
+
 /// A caching fetcher for a JWKS HTTPS endpoint.
 ///
-/// Safe to share across threads and cheap to clone (state is shared). Reuse a
-/// single instance per endpoint to benefit from the cache.
-pub struct HttpsJwks {
+/// Clones share cache state and clone the fetcher, so the fetcher should be
+/// cheap to clone. Pass it by value, or use `Arc<dyn JwksFetcher>` to erase
+/// its type. Reuse a single instance per endpoint to benefit from the cache.
+#[derive(Clone)]
+pub struct HttpsJwks<F: JwksFetcher + Clone = Arc<dyn JwksFetcher>> {
     url: String,
-    fetcher: Arc<dyn JwksFetcher>,
+    fetcher: F,
     state: Arc<Shared>,
 }
 
-impl std::fmt::Debug for HttpsJwks {
+impl<F: JwksFetcher + Clone> std::fmt::Debug for HttpsJwks<F> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HttpsJwks")
             .field("url", &self.url)
@@ -160,9 +168,9 @@ impl Cache {
     }
 }
 
-impl HttpsJwks {
+impl<F: JwksFetcher + Clone> HttpsJwks<F> {
     /// Creates a caching fetcher for `url` using `fetcher` for transport.
-    pub fn new(url: impl Into<String>, fetcher: Arc<dyn JwksFetcher>) -> Self {
+    pub fn new(url: impl Into<String>, fetcher: F) -> Self {
         Self {
             url: url.into(),
             fetcher,
@@ -531,16 +539,6 @@ impl HttpsJwks {
     }
 }
 
-impl Clone for HttpsJwks {
-    fn clone(&self) -> Self {
-        Self {
-            url: self.url.clone(),
-            fetcher: self.fetcher.clone(),
-            state: self.state.clone(),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -681,8 +679,17 @@ mod tests {
 
     #[test]
     fn test_clone_shares_cache_state() {
-        let fetcher = Arc::new(MockFetcher::new(FetchResponse::new(jwks_body())));
-        let jwks = HttpsJwks::new("https://example.com/jwks", fetcher.clone());
+        #[derive(Clone)]
+        struct BorrowedFetcher<'a>(&'a MockFetcher);
+
+        impl JwksFetcher for BorrowedFetcher<'_> {
+            fn fetch(&self, url: &str) -> Result<FetchResponse, JoseError> {
+                self.0.fetch(url)
+            }
+        }
+
+        let fetcher = MockFetcher::new(FetchResponse::new(jwks_body()));
+        let jwks = HttpsJwks::new("https://example.com/jwks", BorrowedFetcher(&fetcher));
         let cloned = jwks.clone();
 
         jwks.keys().unwrap();
@@ -789,8 +796,8 @@ mod tests {
 
     #[test]
     fn test_error_propagates_by_default() {
-        let failing = Arc::new(MockFetcher::failing());
-        let jwks = HttpsJwks::new("https://example.com/jwks", failing);
+        let failing: Arc<dyn JwksFetcher> = Arc::new(MockFetcher::failing());
+        let jwks: HttpsJwks = HttpsJwks::new("https://example.com/jwks", failing);
         // Default: retain_cache_on_error = 0, so the error propagates.
         assert!(jwks.keys().is_err());
     }
