@@ -114,6 +114,19 @@ The Criterion benchmarks compare JWT verification and claims validation (HS256, 
 cargo bench --bench jwt_comparison --bench jwe_comparison
 ```
 
+To compare JWS signature verification with and without compact parsing for
+RS256 (RSA-2048), ES256 (P-256), and Ed25519 with 256- and 1024-byte JWT claims
+payloads, run:
+
+```sh
+cargo bench --bench jws_verification
+```
+
+`jws_verify` reuses a parsed JWS; `jws_parse_verify` parses the compact JWS on
+each iteration, including base64url decoding the header, payload, and signature.
+Both reuse public keys and exclude key generation, signing, key parsing, and
+JWT claims parsing and validation.
+
 ## Testing
 
 The suite includes unit and integration tests, the jose4j JWE test vectors, and allocation-profiling tests using `dhat`. Test the crypto backends separately:

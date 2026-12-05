@@ -32,3 +32,16 @@ pub(crate) use evp::{EvpPkey, EvpPkeyType};
 pub(crate) use ml_dsa::MlDsaKey;
 pub(crate) use rsa::{Rsa, RsaPadding, RsaParam, RsaRef};
 pub(crate) use x509::X509Cert;
+
+/// Drains the thread-local AWS-LC / BoringSSL error queue after a failed FFI
+/// call so stale errors cannot leak to other callers on the same thread.
+pub(crate) fn clear_error_queue() {
+    #[cfg(feature = "aws-lc")]
+    unsafe {
+        aws_lc_sys::ERR_clear_error();
+    }
+    #[cfg(all(feature = "boring", not(feature = "aws-lc")))]
+    unsafe {
+        boring_sys::ERR_clear_error();
+    }
+}

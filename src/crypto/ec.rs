@@ -126,6 +126,7 @@ impl EcPoint {
             )
         };
         if res != 1 {
+            super::clear_error_queue();
             unsafe { EC_POINT_free(ptr) };
             return Err(JoseError::InvalidKey(
                 "EC public point is not on the curve".into(),
@@ -175,6 +176,7 @@ impl EcKey {
         // different curve group; off-curve points were already rejected above.
         let res = unsafe { EC_KEY_set_public_key(self.as_mut_ptr(), point.as_ptr()) };
         if res != 1 {
+            super::clear_error_queue();
             return Err(JoseError::InvalidKey(
                 "invalid EC public key (point at infinity or curve mismatch)".into(),
             ));
@@ -185,6 +187,7 @@ impl EcKey {
     pub(crate) fn set_priv_key(&mut self, mut d: BigNum) -> Result<(), JoseError> {
         let res = unsafe { EC_KEY_set_private_key(self.as_mut_ptr(), d.as_mut_ptr()) };
         if res != 1 {
+            super::clear_error_queue();
             return Err(JoseError::InvalidKey("invalid EC private key".into()));
         }
         Ok(())
@@ -195,6 +198,7 @@ impl EcKey {
         if res == 1 {
             Ok(())
         } else {
+            super::clear_error_queue();
             Err(JoseError::InvalidKey("invalid EC key".into()))
         }
     }
@@ -276,30 +280,54 @@ impl<'a> EcKeyRef<'a> {
         }
     }
 
-    pub(crate) fn sign_concatenated(
+    pub(crate) fn try_sign_concatenated(
         &self,
         message: &[u8],
         digest_alg: digest::Algorithm,
-    ) -> Box<[u8]> {
-        let mut hash_buf = [0u8; digest::MAX_OUTPUT_LEN];
-        let hash = digest::digest_buf(digest_alg, message, &mut hash_buf);
+    ) -> Result<Box<[u8]>, JoseError> {
+        if !self.is_private() {
+            return Err(JoseError::InvalidKey(
+                "ECDSA signing requires a private key".into(),
+            ));
+        }
 
         let padded_len = match digest_alg {
             digest::Algorithm::Sha256 => 32,
             digest::Algorithm::Sha384 => 48,
             digest::Algorithm::Sha512 => 66,
-            digest::Algorithm::Sha1 => unreachable!(),
+            digest::Algorithm::Sha1 => {
+                return Err(JoseError::InvalidAlgorithm(
+                    "SHA-1 is not supported for ECDSA signing".into(),
+                ));
+            }
         };
+
+        let mut hash_buf = [0u8; digest::MAX_OUTPUT_LEN];
+        let hash = digest::digest_buf(digest_alg, message, &mut hash_buf);
 
         unsafe {
             let ecdsa_sig = ECDSA_do_sign(hash.as_ptr(), hash.len(), self.as_ptr());
-            assert!(!ecdsa_sig.is_null(), "ECDSA_do_sign() failed");
+            if ecdsa_sig.is_null() {
+                super::clear_error_queue();
+                return Err(JoseError::InvalidKey("ECDSA signing failed".into()));
+            }
             let r = ECDSA_SIG_get0_r(ecdsa_sig);
             let s = ECDSA_SIG_get0_s(ecdsa_sig);
-            let sig = BigNum::concat_padded_raw(r, s, padded_len);
+            let sig = BigNum::try_concat_padded_raw(r, s, padded_len);
             ECDSA_SIG_free(ecdsa_sig);
-            sig
+            sig.ok_or_else(|| {
+                JoseError::InvalidKey("ECDSA signature does not fit the expected digest size".into())
+            })
         }
+    }
+
+    pub(crate) fn sign_concatenated(
+        &self,
+        message: &[u8],
+        digest_alg: digest::Algorithm,
+    ) -> Box<[u8]> {
+        self.try_sign_concatenated(message, digest_alg)
+            .expect("ECDSA signing failed")
     }
 
     pub(crate) fn verify_concatenated(

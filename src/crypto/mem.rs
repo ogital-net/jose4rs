@@ -167,10 +167,13 @@ impl Deref for ZeroizingVec {
 
 impl Drop for ZeroizingVec {
     fn drop(&mut self) {
-        // SAFETY: `as_mut_ptr()` addresses an allocation of `capacity()` bytes.
-        // OPENSSL_cleanse writes each byte without requiring it to be initialized.
-        unsafe {
-            OPENSSL_cleanse(self.0.as_mut_ptr().cast(), self.0.capacity());
+        let capacity = self.0.capacity();
+        if capacity > 0 {
+            // SAFETY: `as_mut_ptr()` addresses an allocation of `capacity` bytes.
+            // OPENSSL_cleanse writes each byte without requiring it to be initialized.
+            unsafe {
+                OPENSSL_cleanse(self.0.as_mut_ptr().cast(), capacity);
+            }
         }
     }
 }

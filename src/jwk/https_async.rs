@@ -225,8 +225,12 @@ impl<F: AsyncJwksFetcher + Clone> AsyncHttpsJwks<F> {
     ///
     /// Panics if an internal lock is poisoned.
     pub async fn keys(&self) -> Result<Arc<Vec<JsonWebKey>>, JoseError> {
-        // Fast path before acquiring the async single-flight lock.
-        {
+        self.keys_inner(false).await
+    }
+
+    async fn keys_inner(&self, force: bool) -> Result<Arc<Vec<JsonWebKey>>, JoseError> {
+        if !force {
+            // Fast path before acquiring the async single-flight lock.
             let cache = self.state.cache.read().unwrap();
             let now = Instant::now();
             if cache.fresh_until.is_some_and(|t| now < t)
@@ -241,11 +245,13 @@ impl<F: AsyncJwksFetcher + Clone> AsyncHttpsJwks<F> {
         // Re-check after acquiring the lock: another task may have refreshed.
         let prior = {
             let cache = self.state.cache.read().unwrap().clone();
-            let now = Instant::now();
-            if cache.fresh_until.is_some_and(|t| now < t)
-                || cache.retry_after.is_some_and(|t| now < t)
-            {
-                return Ok(cache.keys.clone());
+            if !force {
+                let now = Instant::now();
+                if cache.fresh_until.is_some_and(|t| now < t)
+                    || cache.retry_after.is_some_and(|t| now < t)
+                {
+                    return Ok(cache.keys.clone());
+                }
             }
             cache
         };
@@ -295,7 +301,10 @@ impl<F: AsyncJwksFetcher + Clone> AsyncHttpsJwks<F> {
                 if cache.generation != prior.generation {
                     return Ok(cache.keys.clone());
                 }
-                if !prior.keys.is_empty() && prior.stale_until.is_some_and(|until| now < until) {
+                if !prior.keys.is_empty()
+                    && !self.state.retain_cache_on_error.is_zero()
+                    && prior.stale_until.is_some_and(|until| now < until)
+                {
                     cache.retry_after = now
                         .checked_add(REFRESH_REPRIEVE_THRESHOLD)
                         .map(|retry| retry.min(prior.stale_until.unwrap()));
@@ -306,7 +315,8 @@ impl<F: AsyncJwksFetcher + Clone> AsyncHttpsJwks<F> {
         }
     }
 
-    /// Forces a refresh on the next [`keys`](Self::keys) call.
+    /// Forces a refresh from the endpoint without invalidating the cached keys
+    /// for concurrent readers while the fetch is in flight.
     ///
     /// # Errors
     ///
@@ -316,12 +326,7 @@ impl<F: AsyncJwksFetcher + Clone> AsyncHttpsJwks<F> {
     ///
     /// Panics if an internal lock is poisoned.
     pub async fn refresh(&self) -> Result<Arc<Vec<JsonWebKey>>, JoseError> {
-        {
-            let mut cache = self.state.cache.write().unwrap();
-            cache.fresh_until = None;
-            cache.retry_after = None;
-        }
-        self.keys().await
+        self.keys_inner(true).await
     }
 
     /// Returns the keys, forcing a refresh first if `kid` is not in the
@@ -429,12 +434,7 @@ impl<F: AsyncJwksFetcher + Clone> AsyncHttpsJwks<F> {
 
     /// Refreshes unconditionally, ignoring the refresh-reprieve threshold.
     async fn force_refresh(&self) -> Result<Arc<Vec<JsonWebKey>>, JoseError> {
-        {
-            let mut cache = self.state.cache.write().unwrap();
-            cache.fresh_until = None;
-            cache.retry_after = None;
-        }
-        self.keys().await
+        self.keys_inner(true).await
     }
 
     async fn fetch_and_parse(

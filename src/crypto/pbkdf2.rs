@@ -36,6 +36,7 @@ pub(crate) fn pbkdf2_hmac(
             )
         };
         if res != 1 {
+            super::clear_error_queue();
             return Err(JoseError::new("PKCS5_PBKDF2_HMAC() failed"));
         }
         out

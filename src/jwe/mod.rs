@@ -1826,4 +1826,69 @@ mod tests {
             KeyManagementAlgorithm::A128Kw
         ));
     }
+
+    #[test]
+    fn decrypt_rsa1_5_mitigates_padding_and_length_oracle() {
+        use crate::jwk::JsonWebKeyGenerator;
+
+        let constraints = permit(KeyManagementAlgorithm::Rsa15);
+        let key = JsonWebKeyGenerator::for_encryption(KeyManagementAlgorithm::Rsa15)
+            .generate()
+            .unwrap();
+        let JsonWebKey::Rsa(ref rsa_key) = key else {
+            panic!("expected RSA key");
+        };
+
+        let mut jwe = JsonWebEncryption::new();
+        jwe.set_algorithm(KeyManagementAlgorithm::Rsa15);
+        jwe.set_encryption_method(ContentEncryptionAlgorithm::Aes128Gcm);
+        jwe.set_algorithm_constraints(&constraints);
+        jwe.set_payload("secret");
+        jwe.encrypt(&key).unwrap();
+        let compact = jwe.compact_serialization().unwrap();
+        let parts: Vec<&str> = compact.split('.').collect();
+
+        // 1) Corrupted RSA1_5 ciphertext (invalid PKCS#1 v1.5 padding)
+        let mut bad_padding = base64::url_decode(parts[1]).unwrap().into_vec();
+        bad_padding[0] ^= 0x80;
+        let bad_padding_b64 = String::from_utf8(base64::url_encode(&bad_padding).into_vec()).unwrap();
+        let bad_padding_token = format!(
+            "{}.{}.{}.{}.{}",
+            parts[0], bad_padding_b64, parts[2], parts[3], parts[4]
+        );
+
+        // 2) Valid PKCS#1 v1.5 padding, but wrong CEK length (32 bytes instead of 16)
+        let wrong_len_ek = rsa_key.encrypt_pcks1_1_5(&[0x42; 32]);
+        let wrong_len_b64 = String::from_utf8(base64::url_encode(&wrong_len_ek).into_vec()).unwrap();
+        let wrong_len_token = format!(
+            "{}.{}.{}.{}.{}",
+            parts[0], wrong_len_b64, parts[2], parts[3], parts[4]
+        );
+
+        // 3) Valid encrypted key, tampered auth tag
+        let tampered_tag_token = format!(
+            "{}.{}.{}.{}.AAAAAAAAAAAAAAAAAAAAAA",
+            parts[0], parts[1], parts[2], parts[3]
+        );
+
+        // All three must fail uniformly via content authentication and consume the ciphertext.
+        for token in [bad_padding_token, wrong_len_token, tampered_tag_token] {
+            let mut parsed = JsonWebEncryption::from_compact_serialization(&token).unwrap();
+            parsed.set_algorithm_constraints(&constraints);
+            assert!(matches!(
+                parsed.payload(&key),
+                Err(JoseError::IntegrityError(_))
+            ));
+            assert!(parsed.compact_serialization().is_err());
+        }
+
+        // Public-only key is a key configuration error, still rejected as InvalidKey.
+        let public = key.clone().into_public().unwrap();
+        let mut parsed = JsonWebEncryption::from_compact_serialization(&compact).unwrap();
+        parsed.set_algorithm_constraints(&constraints);
+        assert!(matches!(
+            parsed.payload(&public),
+            Err(JoseError::InvalidKey(_))
+        ));
+    }
 }

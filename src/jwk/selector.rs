@@ -60,7 +60,12 @@ impl VerificationJwkSelector {
         alg: &str,
         keys: &'k [JsonWebKey],
     ) -> Vec<&'k JsonWebKey> {
-        let alg_id = AlgorithmIdentifier::try_from(alg).ok();
+        let Ok(alg_id) = AlgorithmIdentifier::try_from(alg) else {
+            return Vec::new();
+        };
+        if alg_id == AlgorithmIdentifier::None {
+            return Vec::new();
+        }
 
         // Base filter: kty is always required (derived from the alg), kid is
         // required only when the JWS has one, use=sig is omitted-okay.
@@ -71,7 +76,7 @@ impl VerificationJwkSelector {
 
         if matches!(
             alg_id,
-            Some(AlgorithmIdentifier::EdDsa | AlgorithmIdentifier::Ed25519)
+            AlgorithmIdentifier::EdDsa | AlgorithmIdentifier::Ed25519
         ) {
             candidates.retain(|key| Presence::OmittedOkay.meets(alg, key.algorithm()));
         } else if candidates.len() > 1 {
@@ -85,7 +90,12 @@ impl VerificationJwkSelector {
             }
         }
 
-        if let Some(crv) = alg_id.and_then(|alg_id| alg_id.ec_curve()) {
+        let curve = if alg_id == AlgorithmIdentifier::EdDsa {
+            Some("Ed25519")
+        } else {
+            alg_id.ec_curve()
+        };
+        if let Some(crv) = curve {
             candidates.retain(|k| k.curve_name() == Some(crv));
         }
 
@@ -133,7 +143,7 @@ impl VerificationJwkSelector {
             alg.ec_curve()
         };
         let mut candidates = keys.iter().filter(|key| {
-            Self::base_filter(key, key_id, Some(alg), KeyUse::Signature)
+            Self::base_filter(key, key_id, alg, KeyUse::Signature)
                 && key
                     .jwk_algorithm()
                     .is_none_or(|actual| *actual == expected_alg)
@@ -151,12 +161,11 @@ impl VerificationJwkSelector {
     fn base_filter(
         key: &JsonWebKey,
         key_id: Option<&str>,
-        alg: Option<AlgorithmIdentifier>,
+        alg: AlgorithmIdentifier,
         want_use: KeyUse,
     ) -> bool {
         // kty is always required, derived from the algorithm's key type.
-        if let Some(alg) = alg
-            && let Some(kty) = alg.key_type()
+        if let Some(kty) = alg.key_type()
             && key.key_type() != kty
         {
             return false;
@@ -204,19 +213,34 @@ impl DecryptionJwkSelector {
         keys: &'k [JsonWebKey],
     ) -> Vec<&'k JsonWebKey> {
         // For ECDH-ES the key type comes from the ephemeral key; otherwise
-        // from the key-management algorithm.
-        let want_kty: Option<&str> = if alg.starts_with("ECDH-ES") {
-            epk_key_type
-        } else {
-            decryption_alg_key_type(alg)
+        use crate::jwe::KeyManagementAlgorithm as K;
+
+        let Ok(alg_id) = K::try_from(alg) else {
+            return Vec::new();
         };
+
+        let is_ecdh = matches!(
+            alg_id,
+            K::EcdhEs | K::EcdhEsA128Kw | K::EcdhEsA192Kw | K::EcdhEsA256Kw
+        );
 
         keys.iter()
             .filter(|k| {
-                // kty required.
-                if let Some(kty) = want_kty
-                    && k.key_type() != kty
-                {
+                if is_ecdh {
+                    let valid_kty = match epk_key_type {
+                        Some("EC") => k.key_type() == "EC",
+                        Some("OKP") => k.key_type() == "OKP",
+                        Some(_) => false,
+                        None => matches!(k.key_type(), "EC" | "OKP"),
+                    };
+                    if !valid_kty {
+                        return false;
+                    }
+                    // Ed25519 is signature-only; ECDH-ES over OKP requires X25519.
+                    if k.key_type() == "OKP" && k.curve_name() != Some("X25519") {
+                        return false;
+                    }
+                } else if k.key_type() != decryption_alg_key_type(alg_id) {
                     return false;
                 }
                 // kid required only when the JWE carries one.
@@ -247,13 +271,12 @@ impl DecryptionJwkSelector {
     }
 }
 
-/// The JWK `kty` a key for a JWE key-management algorithm belongs to.
-fn decryption_alg_key_type(alg: &str) -> Option<&'static str> {
+/// The JWK `kty` a key for a non-ECDH JWE key-management algorithm belongs to.
+fn decryption_alg_key_type(alg: crate::jwe::KeyManagementAlgorithm) -> &'static str {
     use crate::jwe::KeyManagementAlgorithm as K;
-    let alg = K::try_from(alg).ok()?;
     match alg {
-        K::Rsa15 | K::RsaOaep | K::RsaOaep256 | K::RsaOaep384 | K::RsaOaep512 => Some("RSA"),
-        K::EcdhEs | K::EcdhEsA128Kw | K::EcdhEsA192Kw | K::EcdhEsA256Kw => Some("EC"),
+        K::Rsa15 | K::RsaOaep | K::RsaOaep256 | K::RsaOaep384 | K::RsaOaep512 => "RSA",
+        K::EcdhEs | K::EcdhEsA128Kw | K::EcdhEsA192Kw | K::EcdhEsA256Kw => "EC",
         K::A128Kw
         | K::A192Kw
         | K::A256Kw
@@ -263,7 +286,7 @@ fn decryption_alg_key_type(alg: &str) -> Option<&'static str> {
         | K::Pbes2Hs256A128Kw
         | K::Pbes2Hs384A192Kw
         | K::Pbes2Hs512A256Kw
-        | K::Direct => Some("oct"),
+        | K::Direct => "oct",
     }
 }
 
@@ -478,5 +501,31 @@ mod tests {
             sel.select_list(Some("x"), "ECDH-ES", Some("EC"), keys)
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn test_selectors_reject_unknown_none_and_wrong_okp_curves() {
+        let x25519 =
+            r#"{"kty":"OKP","crv":"X25519","x":"QfjAvWo5cahODIFx0AB9lzYyHQMVApVjVFkL-GXSQwk"}"#;
+        let ed25519 =
+            r#"{"kty":"OKP","crv":"Ed25519","x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"}"#;
+        let oct = r#"{"kty":"oct","k":"Fdh9u8rINxfivbrianbbVT1u232VQBZYKx1HGAGPt2I"}"#;
+        let set = set_with(&[EC1, x25519, ed25519, oct]);
+        let keys = set.keys();
+
+        let ver = VerificationJwkSelector::new();
+        assert!(ver.select_list(None, "none", keys).is_empty());
+        assert!(ver.select_list(None, "UNKNOWN", keys).is_empty());
+        // EdDSA must select only Ed25519, never X25519.
+        let eddsa = ver.select_list(None, "EdDSA", keys);
+        assert_eq!(eddsa.len(), 1);
+        assert_eq!(eddsa[0].curve_name(), Some("Ed25519"));
+
+        let dec = DecryptionJwkSelector::new();
+        assert!(dec.select_list(None, "UNKNOWN", None, keys).is_empty());
+        // ECDH-ES with no epk_key_type must exclude oct and Ed25519.
+        let ecdh = dec.select_list(None, "ECDH-ES", None, keys);
+        assert_eq!(ecdh.len(), 1);
+        assert_eq!(ecdh[0].curve_name(), Some("X25519"));
     }
 }

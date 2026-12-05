@@ -1,8 +1,12 @@
 use std::fmt;
 
-#[cfg(feature = "base64")]
+#[cfg(not(any(feature = "base64-simd", feature = "base64")))]
+compile_error!("no base64 backend selected; enable `base64-simd` (default) or `base64`");
+
+#[cfg(all(feature = "base64", not(feature = "base64-simd")))]
+#[allow(clippy::module_inception)]
 mod base64;
-#[cfg(feature = "base64")]
+#[cfg(all(feature = "base64", not(feature = "base64-simd")))]
 pub(crate) use base64::*;
 
 #[cfg(feature = "base64-simd")]

@@ -69,6 +69,7 @@ impl EvpAeadCtx {
                 aad.as_ptr(),
                 aad.len(),
             ) {
+                super::clear_error_queue();
                 return Err(JoseError::new("encryption failed"));
             }
         }
@@ -96,6 +97,7 @@ impl EvpAeadCtx {
                 aad.as_ptr(),
                 aad.len(),
             ) {
+                super::clear_error_queue();
                 return Err(JoseError::IntegrityError(
                     "AEAD decryption failed (authentication tag mismatch or invalid ciphertext)"
                         .into(),

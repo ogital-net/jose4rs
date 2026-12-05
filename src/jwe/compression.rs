@@ -53,7 +53,7 @@ pub(crate) fn decompress(data: &[u8], max_size: usize) -> Result<Vec<u8>, JoseEr
     let mut decoder = flate2::read::DeflateDecoder::new(data);
     // Read one byte past the cap so an oversized stream is detectable.
     let mut out = Vec::with_capacity(data.len().min(max_size));
-    let mut limited = decoder.by_ref().take((max_size as u64) + 1);
+    let mut limited = decoder.by_ref().take((max_size as u64).saturating_add(1));
     limited
         .read_to_end(&mut out)
         .map_err(|e| JoseError::new(format!("DEFLATE decompression failed: {e}")))?;

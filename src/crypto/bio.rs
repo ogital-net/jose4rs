@@ -24,6 +24,23 @@ impl Bio<'static> {
             PhantomData,
         )
     }
+
+    /// Cleanses the owned memory buffer of a writable `BIO_s_mem()` before it
+    /// is freed (used after serializing private keys to PEM).
+    pub(crate) fn cleanse(&mut self) {
+        unsafe {
+            let mut ptr = MaybeUninit::<*const u8>::uninit();
+            let mut len: usize = 0;
+            if 1 == BIO_mem_contents(self.as_ptr(), ptr.as_mut_ptr(), &raw mut len) {
+                let ptr = ptr.assume_init();
+                if len > 0 && !ptr.is_null() {
+                    // SAFETY: `Bio::new()` owns a writable `BIO_s_mem()` heap
+                    // buffer of `len` bytes.
+                    super::mem::cleanse(std::slice::from_raw_parts_mut(ptr.cast_mut(), len));
+                }
+            }
+        }
+    }
 }
 
 impl<'a> Bio<'a> {
@@ -72,6 +89,7 @@ impl<'a> Bio<'a> {
             )
         };
         if ptr.is_null() {
+            super::clear_error_queue();
             None
         } else {
             Some(unsafe { EvpPkey::from_raw_ptr(ptr) })
@@ -88,6 +106,7 @@ impl<'a> Bio<'a> {
             )
         };
         if ptr.is_null() {
+            super::clear_error_queue();
             None
         } else {
             Some(unsafe { EvpPkey::from_raw_ptr(ptr) })

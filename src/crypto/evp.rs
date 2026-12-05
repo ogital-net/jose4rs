@@ -216,11 +216,11 @@ impl EvpPkey {
         pkey
     }
 
-    pub(crate) fn generate_rsa(bits: u16) -> Self {
+    pub(crate) fn generate_rsa(bits: u16) -> Result<Self, JoseError> {
         let mut ctx = EvpPkeyCtx::new(EvpPkeyType::Rsa);
         ctx.keygen_init();
-        ctx.set_keygen_rsa_bits(bits);
-        ctx.keygen()
+        ctx.set_keygen_rsa_bits(bits)?;
+        ctx.try_keygen()
     }
 
     pub(crate) fn generate_ec(curve: Curve) -> Self {
@@ -297,13 +297,29 @@ impl EvpPkey {
     }
 
     pub(crate) fn sign(&self, message: &[u8], digest: digest::Algorithm) -> Box<[u8]> {
-        self.sign_internal(message, Some(digest), false)
+        self.try_sign(message, digest)
             .expect("signing with an RSA/EC key should not fail to initialize")
     }
 
+    pub(crate) fn try_sign(
+        &self,
+        message: &[u8],
+        digest: digest::Algorithm,
+    ) -> Result<Box<[u8]>, JoseError> {
+        self.sign_internal(message, Some(digest), false)
+    }
+
     pub(crate) fn sign_rsa_pss(&self, message: &[u8], digest: digest::Algorithm) -> Box<[u8]> {
-        self.sign_internal(message, Some(digest), true)
+        self.try_sign_rsa_pss(message, digest)
             .expect("RSA-PSS signing should not fail to initialize")
+    }
+
+    pub(crate) fn try_sign_rsa_pss(
+        &self,
+        message: &[u8],
+        digest: digest::Algorithm,
+    ) -> Result<Box<[u8]>, JoseError> {
+        self.sign_internal(message, Some(digest), true)
     }
 
     pub(crate) fn sign_eddsa(&self, message: &[u8]) -> Result<Box<[u8]>, JoseError> {
@@ -338,57 +354,57 @@ impl EvpPkey {
                 self.0.as_ptr(),
             )
         } {
+            super::clear_error_queue();
             return Err(JoseError::InvalidKey(
                 "key cannot be used for this signing operation".into(),
             ));
         }
 
-        if rsa_pss {
-            assert!(
-                1 == unsafe { EVP_PKEY_CTX_set_rsa_padding(pctx, RsaPadding::Pkcs1Pss.into()) },
-                "EVP_PKEY_CTX_set_rsa_padding() failed"
-            );
-            assert!(
-                1 == unsafe { EVP_PKEY_CTX_set_rsa_mgf1_md(pctx, md) },
-                "EVP_PKEY_CTX_set_rsa_mgf1_md() failed"
-            );
-            assert!(
-                1 == unsafe { EVP_PKEY_CTX_set_rsa_pss_saltlen(pctx, RSA_PSS_SALTLEN_DIGEST) },
-                "EVP_PKEY_CTX_set_rsa_pss_saltlen() failed"
-            );
+        if rsa_pss
+            && (1 != unsafe { EVP_PKEY_CTX_set_rsa_padding(pctx, RsaPadding::Pkcs1Pss.into()) }
+                || 1 != unsafe { EVP_PKEY_CTX_set_rsa_mgf1_md(pctx, md) }
+                || 1 != unsafe { EVP_PKEY_CTX_set_rsa_pss_saltlen(pctx, RSA_PSS_SALTLEN_DIGEST) })
+        {
+            super::clear_error_queue();
+            return Err(JoseError::InvalidKey(
+                "key cannot be used with the requested RSA-PSS parameters".into(),
+            ));
         }
 
         // Determine the maximum length of the signature.
         let mut sig_len = 0;
-        assert!(
-            1 == unsafe {
-                EVP_DigestSign(
-                    md_ctx.as_mut_ptr(),
-                    ptr::null_mut(),
-                    &raw mut sig_len,
-                    message.as_ptr(),
-                    message.len(),
-                )
-            },
-            "EVP_DigestSign() failed"
-        );
-
-        let mut signature = Vec::with_capacity(sig_len);
-        assert!(
-            1 == unsafe {
-                EVP_DigestSign(
-                    md_ctx.as_mut_ptr(),
-                    signature.as_mut_ptr(),
-                    &raw mut sig_len,
-                    message.as_ptr(),
-                    message.len(),
-                )
-            },
-            "EVP_DigestSign() failed"
-        );
-        unsafe {
-            signature.set_len(sig_len);
+        if 1 != unsafe {
+            EVP_DigestSign(
+                md_ctx.as_mut_ptr(),
+                ptr::null_mut(),
+                &raw mut sig_len,
+                message.as_ptr(),
+                message.len(),
+            )
+        } {
+            super::clear_error_queue();
+            return Err(JoseError::InvalidKey(
+                "key cannot be used for this signing operation".into(),
+            ));
         }
+
+        let mut signature = vec![0u8; sig_len];
+        if 1 != unsafe {
+            EVP_DigestSign(
+                md_ctx.as_mut_ptr(),
+                signature.as_mut_ptr(),
+                &raw mut sig_len,
+                message.as_ptr(),
+                message.len(),
+            )
+        } || sig_len > signature.len()
+        {
+            super::clear_error_queue();
+            return Err(JoseError::InvalidKey(
+                "signing failed for the supplied key".into(),
+            ));
+        }
+        signature.truncate(sig_len);
         Ok(signature.into_boxed_slice())
     }
 
@@ -465,6 +481,7 @@ impl EvpPkey {
                 self.0.as_ptr(),
             )
         } {
+            super::clear_error_queue();
             return false;
         }
 
@@ -474,10 +491,11 @@ impl EvpPkey {
                 || 1 != unsafe { EVP_PKEY_CTX_set_rsa_mgf1_md(pctx, md) }
                 || 1 != unsafe { EVP_PKEY_CTX_set_rsa_pss_saltlen(pctx, RSA_PSS_SALTLEN_DIGEST) })
         {
+            super::clear_error_queue();
             return false;
         }
 
-        1 == unsafe {
+        let ok = 1 == unsafe {
             EVP_DigestVerify(
                 md_ctx.as_mut_ptr(),
                 signature.as_ptr(),
@@ -485,7 +503,11 @@ impl EvpPkey {
                 message.as_ptr(),
                 message.len(),
             )
+        };
+        if !ok {
+            super::clear_error_queue();
         }
+        ok
     }
 
     pub(crate) fn derive(&self, peer: &EvpPkey) -> Result<mem::Zeroizing<Box<[u8]>>, JoseError> {
@@ -503,24 +525,28 @@ impl EvpPkey {
         let mut len = 0usize;
         unsafe {
             if 1 != EVP_PKEY_derive_init(pctx.as_mut_ptr()) {
+                super::clear_error_queue();
                 return Err(JoseError::InvalidKey(
                     "key cannot be used for key agreement (ECDH)".into(),
                 ));
             }
             // SAFETY: EVP_PKEY_derive_set_peer only reads the key and bumps the refcount
             if 1 != EVP_PKEY_derive_set_peer(pctx.as_mut_ptr(), peer.as_ptr().cast_mut()) {
+                super::clear_error_queue();
                 return Err(JoseError::InvalidKey(
                     "peer key is not suitable for key agreement (ECDH); it must use the same curve"
                         .into(),
                 ));
             }
             if 1 != EVP_PKEY_derive(pctx.as_mut_ptr(), ptr::null_mut(), &raw mut len) {
+                super::clear_error_queue();
                 return Err(JoseError::InvalidKey("key agreement (ECDH) failed".into()));
             }
         }
         let mut out = mem::Zeroizing::new(vec![0; len].into_boxed_slice());
         unsafe {
             if 1 != EVP_PKEY_derive(pctx.as_mut_ptr(), out.as_mut_ptr(), &raw mut len) {
+                super::clear_error_queue();
                 return Err(JoseError::InvalidKey("key agreement (ECDH) failed".into()));
             }
         }
@@ -535,6 +561,7 @@ impl EvpPkey {
     pub(crate) fn private_key_to_der(&self) -> Result<Box<[u8]>, JoseError> {
         let mut cbb = Cbb::with_capacity(self.key_size_bytes() * 4);
         if 1 != unsafe { EVP_marshal_private_key(cbb.as_mut_ptr(), self.as_ptr()) } {
+            super::clear_error_queue();
             return Err(JoseError::InvalidKey("unsupported key type".into()));
         }
         Ok(cbb.into_boxed_slice())
@@ -543,6 +570,7 @@ impl EvpPkey {
     pub(crate) fn public_key_to_der(&self) -> Result<Box<[u8]>, JoseError> {
         let mut cbb = Cbb::with_capacity(self.key_size_bytes() * 4);
         if 1 != unsafe { EVP_marshal_public_key(cbb.as_mut_ptr(), self.as_ptr()) } {
+            super::clear_error_queue();
             return Err(JoseError::InvalidKey("unsupported key type".into()));
         }
         Ok(cbb.into_boxed_slice())
@@ -557,6 +585,7 @@ impl EvpPkey {
         let mut inp = der.as_ptr();
         let pkey = unsafe { d2i_AutoPrivateKey(ptr::null_mut(), &raw mut inp, len) };
         if pkey.is_null() {
+            super::clear_error_queue();
             return Err(JoseError::InvalidKey("invalid private key DER".into()));
         }
         let pkey = unsafe { Self::from_raw_ptr(pkey) };
@@ -577,6 +606,7 @@ impl EvpPkey {
         let mut inp = der.as_ptr();
         let pkey = unsafe { d2i_PUBKEY(ptr::null_mut(), &raw mut inp, len) };
         if pkey.is_null() {
+            super::clear_error_queue();
             return Err(JoseError::InvalidKey("invalid public key DER".into()));
         }
         let pkey = unsafe { Self::from_raw_ptr(pkey) };
@@ -601,10 +631,14 @@ impl EvpPkey {
                 ptr::null_mut(),
             )
         } {
+            bio.cleanse();
+            super::clear_error_queue();
             return Err(JoseError::InvalidKey("unsupported key type".into()));
         }
         // SAFETY: PEM format is guaranteed to be valid UTF-8
-        unsafe { Ok(Box::from(std::str::from_utf8_unchecked(bio.as_slice()))) }
+        let pem = unsafe { Box::from(std::str::from_utf8_unchecked(bio.as_slice())) };
+        bio.cleanse();
+        Ok(pem)
     }
 
     pub(crate) fn public_key_to_pem(&self) -> Result<Box<str>, JoseError> {
@@ -613,6 +647,7 @@ impl EvpPkey {
             // SAFETY: PEM_write_bio_PUBKEY only reads the key; C API lacks const qualifier
             PEM_write_bio_PUBKEY(bio.as_mut_ptr(), self.as_ptr().cast_mut())
         } {
+            super::clear_error_queue();
             return Err(JoseError::InvalidKey("unsupported key type".into()));
         }
         // SAFETY: PEM format is guaranteed to be valid UTF-8
@@ -724,6 +759,7 @@ impl EvpPkey {
         if initialized != 1
             || 1 != unsafe { EVP_PKEY_CTX_set_rsa_padding(pctx.as_mut_ptr(), padding.into()) }
         {
+            super::clear_error_queue();
             return Err(JoseError::InvalidKey(
                 "key cannot be used for the requested RSA encryption or decryption".into(),
             ));
@@ -734,6 +770,7 @@ impl EvpPkey {
                     || 1 != EVP_PKEY_CTX_set_rsa_mgf1_md(pctx.as_mut_ptr(), digest_alg.as_ptr())
             }
         {
+            super::clear_error_queue();
             return Err(JoseError::InvalidKey(
                 "key cannot be used with the requested RSA-OAEP parameters".into(),
             ));
@@ -760,6 +797,7 @@ impl EvpPkey {
                 plaintext.len(),
             )
         } {
+            super::clear_error_queue();
             return Err(JoseError::InvalidKey(
                 "could not size RSA ciphertext".into(),
             ));
@@ -776,6 +814,7 @@ impl EvpPkey {
             )
         };
         if ret != 1 || out_len > ciphertext.len() {
+            super::clear_error_queue();
             return Err(JoseError::InvalidKey(
                 "RSA encryption failed for the supplied key and plaintext".into(),
             ));
@@ -803,6 +842,7 @@ impl EvpPkey {
                 ciphertext.len(),
             )
         } {
+            super::clear_error_queue();
             return Err(JoseError::IntegrityError(
                 "asymmetric decryption failed".into(),
             ));
@@ -819,6 +859,7 @@ impl EvpPkey {
             )
         };
         if ret != 1 || out_len > plaintext.len() {
+            super::clear_error_queue();
             return Err(JoseError::IntegrityError(
                 "asymmetric decryption failed (ciphertext integrity check failed)".into(),
             ));
@@ -910,22 +951,29 @@ impl EvpPkeyCtx {
         assert_eq!(1, unsafe { EVP_PKEY_keygen_init(self.as_mut_ptr()) });
     }
 
-    fn set_keygen_rsa_bits(&mut self, bits: u16) {
-        assert!(
-            1 == unsafe { EVP_PKEY_CTX_set_rsa_keygen_bits(self.as_mut_ptr(), bits.into()) },
-            "EVP_PKEY_CTX_set_rsa_keygen_bits() failed"
-        );
+    fn set_keygen_rsa_bits(&mut self, bits: u16) -> Result<(), JoseError> {
+        if 1 != unsafe { EVP_PKEY_CTX_set_rsa_keygen_bits(self.as_mut_ptr(), bits.into()) } {
+            super::clear_error_queue();
+            return Err(JoseError::InvalidKey(format!(
+                "invalid RSA key size: {bits} bits"
+            )));
+        }
+        Ok(())
+    }
+
+    fn try_keygen(&mut self) -> Result<EvpPkey, JoseError> {
+        let mut evp_pkey_ptr = ptr::null_mut::<EVP_PKEY>();
+        if 1 != unsafe { EVP_PKEY_keygen(self.as_mut_ptr(), &raw mut evp_pkey_ptr) }
+            || evp_pkey_ptr.is_null()
+        {
+            super::clear_error_queue();
+            return Err(JoseError::InvalidKey("key generation failed".into()));
+        }
+        Ok(unsafe { EvpPkey::from_raw_ptr(evp_pkey_ptr) })
     }
 
     fn keygen(&mut self) -> EvpPkey {
-        let mut evp_pkey_ptr = ptr::null_mut::<EVP_PKEY>();
-        unsafe {
-            assert!(
-                1 == EVP_PKEY_keygen(self.as_mut_ptr(), &raw mut evp_pkey_ptr),
-                "EVP_PKEY_keygen() failed"
-            );
-            EvpPkey::from_raw_ptr(evp_pkey_ptr)
-        }
+        self.try_keygen().expect("EVP_PKEY_keygen() failed")
     }
 }
 
@@ -994,7 +1042,7 @@ mod tests {
 
     #[test]
     fn test_rsa_oaep_rejects_oversized_plaintext() {
-        let key = EvpPkey::generate_rsa(2048);
+        let key = EvpPkey::generate_rsa(2048).unwrap();
         let plaintext = vec![0; key.key_size_bytes()];
         assert!(matches!(
             key.rsa_encrypt(RsaPadding::Pkcs1Oaep, digest::Algorithm::Sha256, &plaintext),
@@ -1004,7 +1052,7 @@ mod tests {
 
     #[test]
     fn test_rsa_oaep_returns_integrity_error_for_invalid_ciphertext() {
-        let key = EvpPkey::generate_rsa(2048);
+        let key = EvpPkey::generate_rsa(2048).unwrap();
         let ciphertext = vec![0; key.key_size_bytes()];
         assert!(matches!(
             key.rsa_decrypt(
@@ -1018,7 +1066,7 @@ mod tests {
 
     #[test]
     fn test_rsa_pss_signing_uses_digest_length_salt() {
-        let key = EvpPkey::generate_rsa(2048);
+        let key = EvpPkey::generate_rsa(2048).unwrap();
         let rsa = key.rsa().unwrap();
         let message = b"JOSE RSA-PSS salt length";
 
@@ -1050,7 +1098,7 @@ mod tests {
     #[allow(clippy::cast_possible_truncation)]
     #[allow(clippy::cast_possible_wrap)]
     fn test_rsa_pss_verification_requires_digest_length_salt() {
-        let key = EvpPkey::generate_rsa(2048);
+        let key = EvpPkey::generate_rsa(2048).unwrap();
         let rsa = key.rsa().unwrap();
         let message = b"JOSE RSA-PSS salt length";
 
@@ -1114,10 +1162,18 @@ FjsRvi0CAwEAAQ==
     #[test]
     fn test_generate_rsa() {
         for bits in [2048, 3072, 4096] {
-            let rsa = EvpPkey::generate_rsa(bits);
+            let rsa = EvpPkey::generate_rsa(bits).unwrap();
             assert_eq!(rsa.key_type(), EvpPkeyType::Rsa);
             assert_eq!(rsa.key_size_bits(), bits.into());
         }
+        assert!(matches!(
+            EvpPkey::generate_rsa(0),
+            Err(JoseError::InvalidKey(_))
+        ));
+        assert!(matches!(
+            EvpPkey::generate_rsa(128),
+            Err(JoseError::InvalidKey(_))
+        ));
     }
 
     #[test]
@@ -1165,7 +1221,7 @@ FjsRvi0CAwEAAQ==
 
     #[test]
     fn test_key_to_pem() {
-        let rsa = EvpPkey::generate_rsa(2048);
+        let rsa = EvpPkey::generate_rsa(2048).unwrap();
         let ec = EvpPkey::generate_ec(Curve::P256);
         let eddsa = EvpPkey::generate_ed25519();
 
@@ -1186,7 +1242,7 @@ FjsRvi0CAwEAAQ==
 
     #[test]
     fn test_get_raw() {
-        let evp = EvpPkey::generate_rsa(2048);
+        let evp = EvpPkey::generate_rsa(2048).unwrap();
         assert!(evp.get_raw_public_key().is_none());
         assert!(evp.get_raw_private_key().is_none());
 
@@ -1197,7 +1253,7 @@ FjsRvi0CAwEAAQ==
 
     #[test]
     fn test_rsaes() {
-        let evp = EvpPkey::generate_rsa(2048);
+        let evp = EvpPkey::generate_rsa(2048).unwrap();
 
         for (padding, md) in [
             (RsaPadding::Pkcs1, digest::Algorithm::Sha1),
@@ -1224,7 +1280,7 @@ FjsRvi0CAwEAAQ==
 
         let evp_ec3 = EvpPkey::generate_ec(Curve::P521);
         assert!(evp_ec1.derive(&evp_ec3).is_err());
-        let evp_rsa = EvpPkey::generate_rsa(2048);
+        let evp_rsa = EvpPkey::generate_rsa(2048).unwrap();
         assert!(evp_ec1.derive(&evp_rsa).is_err());
 
         let evp_x25519_1 = EvpPkey::generate_x25519();

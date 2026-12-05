@@ -198,7 +198,7 @@ impl RsaJsonWebKey {
 
     fn from_x509_cert(cert: &X509Cert) -> Result<Self, JoseError> {
         let pkey = cert.public_key()?;
-        if pkey.key_type() != EvpPkeyType::Rsa {
+        if !matches!(pkey.key_type(), EvpPkeyType::Rsa | EvpPkeyType::RsaPss) {
             return Err(JoseError::InvalidKey(
                 "certificate public key is not an RSA key".into(),
             ));
@@ -518,19 +518,39 @@ impl RsaJsonWebKey {
         if n.is_zero() || n.num_bits() < 8 {
             return Err(JoseError::InvalidKey("invalid 'n' parameter".to_string()));
         }
-        if e.is_zero() || !e.is_odd() || e.num_bits() < 2 {
+        if e.is_zero() || !e.is_odd() || e.num_bits() < 2 || e >= n {
             return Err(JoseError::InvalidKey("invalid 'e' parameter".to_string()));
         }
         let private = d.is_some();
+        let has_any_factor = p.is_some() || q.is_some();
+        let has_any_crt = dp.is_some() || dq.is_some() || qi.is_some();
+        if !private && (has_any_factor || has_any_crt) {
+            return Err(JoseError::InvalidKey(
+                "RSA private factors or CRT parameters require 'd'".into(),
+            ));
+        }
+        if p.is_some() != q.is_some() {
+            return Err(JoseError::InvalidKey(
+                "RSA key must specify both 'p' and 'q' or neither".into(),
+            ));
+        }
+        if has_any_crt && !(p.is_some() && dp.is_some() && dq.is_some() && qi.is_some()) {
+            return Err(JoseError::InvalidKey(
+                "RSA CRT parameters 'dp', 'dq', and 'qi' must all be present alongside 'p' and 'q'"
+                    .into(),
+            ));
+        }
+
         rsa.set_key(n, e, d)?;
 
-        #[allow(clippy::unnecessary_unwrap)]
-        if private && p.is_some() && q.is_some() {
-            rsa.set_factors(p.unwrap(), q.unwrap())?;
-
-            if dp.is_some() && dq.is_some() && qi.is_some() {
-                rsa.set_crt_params(dp.unwrap(), dq.unwrap(), qi.unwrap())?;
+        if let (Some(p), Some(q)) = (p, q) {
+            rsa.set_factors(p, q)?;
+            if let (Some(dp), Some(dq), Some(qi)) = (dp, dq, qi) {
+                rsa.set_crt_params(dp, dq, qi)?;
             }
+        }
+        if private {
+            rsa.check_key()?;
         }
 
         let alg = value.get("alg")?.map(str::parse).transpose()?;
@@ -549,5 +569,71 @@ impl TryFrom<BTreeMap<String, String>> for RsaJsonWebKey {
 
     fn try_from(value: BTreeMap<String, String>) -> Result<Self, Self::Error> {
         RsaJsonWebKey::from_map(&value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jwk::{JsonWebKey, JsonWebKeyGenerator};
+    use crate::jws::AlgorithmIdentifier;
+    use simd_json::derived::{MutableObject, ValueObjectAccessAsScalar as _};
+    use simd_json::prelude::Writable as _;
+
+    #[test]
+    fn rejects_exponent_not_less_than_modulus() {
+        let mut map = BTreeMap::new();
+        map.insert("n".into(), "Aw".into()); // 3
+        map.insert("e".into(), "Aw".into()); // 3 == n
+        assert!(matches!(
+            RsaJsonWebKey::try_from(map),
+            Err(JoseError::InvalidKey(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_partial_or_corrupted_crt_parameters() {
+        let generated = JsonWebKeyGenerator::for_signature(AlgorithmIdentifier::RsaUsingSha256)
+            .generate()
+            .unwrap();
+        let json = generated.to_json(OutputControlLevel::IncludePrivate);
+
+        // Missing q (partial factors)
+        let mut partial_factors =
+            simd_json::to_owned_value(&mut json.clone().into_bytes()).unwrap();
+        let _ = partial_factors.remove("q");
+        assert!(matches!(
+            JsonWebKey::from_json(partial_factors.encode()),
+            Err(JoseError::InvalidKey(_))
+        ));
+
+        // Missing qi (partial CRT)
+        let mut partial_crt = simd_json::to_owned_value(&mut json.clone().into_bytes()).unwrap();
+        let _ = partial_crt.remove("qi");
+        assert!(matches!(
+            JsonWebKey::from_json(partial_crt.encode()),
+            Err(JoseError::InvalidKey(_))
+        ));
+
+        // Factors without d
+        let mut no_d = simd_json::to_owned_value(&mut json.clone().into_bytes()).unwrap();
+        let _ = no_d.remove("d");
+        assert!(matches!(
+            JsonWebKey::from_json(no_d.encode()),
+            Err(JoseError::InvalidKey(_))
+        ));
+
+        // Corrupted dp (fails RSA_check_key)
+        let mut corrupted = simd_json::to_owned_value(&mut json.into_bytes()).unwrap();
+        let mut dp = base64::url_decode(corrupted.get_str("dp").unwrap())
+            .unwrap()
+            .into_vec();
+        dp[0] ^= 0x01;
+        let dp_b64 = String::from_utf8(base64::url_encode(&dp).into_vec()).unwrap();
+        corrupted.insert("dp", dp_b64).unwrap();
+        assert!(matches!(
+            JsonWebKey::from_json(corrupted.encode()),
+            Err(JoseError::InvalidKey(_))
+        ));
     }
 }

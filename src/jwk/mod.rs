@@ -971,7 +971,7 @@ impl JsonWebKeyGenerator {
                 | KeyManagementAlgorithm::RsaOaep256
                 | KeyManagementAlgorithm::RsaOaep384
                 | KeyManagementAlgorithm::RsaOaep512 => {
-                    let key = EvpPkey::generate_rsa(self.key_bits.unwrap_or(2048));
+                    let key = EvpPkey::generate_rsa(self.key_bits.unwrap_or(2048))?;
                     let mut jwk = RsaJsonWebKey::new(key, Some(alg.into()));
                     jwk.set_key_use(KeyUse::Encryption);
                     Ok(JsonWebKey::Rsa(jwk))
@@ -987,15 +987,9 @@ impl JsonWebKeyGenerator {
                             Some(alg.into()),
                         )))
                     }
-                    Some(OkpCurve::Ed25519) => {
-                        // Ed25519 is a signature curve and cannot do ECDH key
-                        // agreement; fall through to the EC default below.
-                        let key = EvpPkey::generate_ec(EcCurve::P256);
-                        Ok(JsonWebKey::EllipticCurve(EcJsonWebKey::new(
-                            key,
-                            Some(alg.into()),
-                        )))
-                    }
+                    Some(OkpCurve::Ed25519) => Err(JoseError::InvalidKey(
+                        "Ed25519 cannot be used for ECDH-ES key agreement; use X25519".into(),
+                    )),
                     None => {
                         // Default to the widely-supported P-256 curve for ECDH.
                         let key = EvpPkey::generate_ec(EcCurve::P256);
@@ -1080,15 +1074,15 @@ impl JsonWebKeyGenerator {
                     )))
                 }
                 AlgorithmIdentifier::RsaUsingSha256 => {
-                    let key = EvpPkey::generate_rsa(self.key_bits.unwrap_or(2048));
+                    let key = EvpPkey::generate_rsa(self.key_bits.unwrap_or(2048))?;
                     Ok(JsonWebKey::Rsa(RsaJsonWebKey::new(key, Some(alg.into()))))
                 }
                 AlgorithmIdentifier::RsaUsingSha384 => {
-                    let key = EvpPkey::generate_rsa(self.key_bits.unwrap_or(2048));
+                    let key = EvpPkey::generate_rsa(self.key_bits.unwrap_or(2048))?;
                     Ok(JsonWebKey::Rsa(RsaJsonWebKey::new(key, Some(alg.into()))))
                 }
                 AlgorithmIdentifier::RsaUsingSha512 => {
-                    let key = EvpPkey::generate_rsa(self.key_bits.unwrap_or(3072));
+                    let key = EvpPkey::generate_rsa(self.key_bits.unwrap_or(3072))?;
                     Ok(JsonWebKey::Rsa(RsaJsonWebKey::new(key, Some(alg.into()))))
                 }
                 AlgorithmIdentifier::EcdsaUsingP256CurveAndSha256 => {
@@ -1128,15 +1122,15 @@ impl JsonWebKeyGenerator {
                     )))
                 }
                 AlgorithmIdentifier::RsaPssUsingSha256 => {
-                    let key = EvpPkey::generate_rsa(self.key_bits.unwrap_or(2048));
+                    let key = EvpPkey::generate_rsa(self.key_bits.unwrap_or(2048))?;
                     Ok(JsonWebKey::Rsa(RsaJsonWebKey::new(key, Some(alg.into()))))
                 }
                 AlgorithmIdentifier::RsaPssUsingSha384 => {
-                    let key = EvpPkey::generate_rsa(self.key_bits.unwrap_or(2048));
+                    let key = EvpPkey::generate_rsa(self.key_bits.unwrap_or(2048))?;
                     Ok(JsonWebKey::Rsa(RsaJsonWebKey::new(key, Some(alg.into()))))
                 }
                 AlgorithmIdentifier::RsaPssUsingSha512 => {
-                    let key = EvpPkey::generate_rsa(self.key_bits.unwrap_or(3072));
+                    let key = EvpPkey::generate_rsa(self.key_bits.unwrap_or(3072))?;
                     Ok(JsonWebKey::Rsa(RsaJsonWebKey::new(key, Some(alg.into()))))
                 }
                 // `alg` is one of the three `MlDsa*` variants matched here, so
@@ -1304,7 +1298,7 @@ mod tests {
 
     #[test]
     fn test_from_pem() {
-        let rsa_key = EvpPkey::generate_rsa(2048);
+        let rsa_key = EvpPkey::generate_rsa(2048).unwrap();
         let ec_key = EvpPkey::generate_ec(EcCurve::P256);
         let eddsa_key = EvpPkey::generate_ed25519();
 
@@ -1712,6 +1706,22 @@ mod tests {
         let rsa_der = rsa.to_pkcs8_der().unwrap();
         assert!(ec::EcJsonWebKey::from_der(&rsa_der).is_err());
         assert!(okp::OkpJsonWebKey::from_der(&rsa_der).is_err());
+    }
+
+    #[test]
+    fn test_generator_rejects_invalid_rsa_bits_and_ed25519_for_ecdh() {
+        assert!(matches!(
+            JsonWebKeyGenerator::for_signature(AlgorithmIdentifier::RsaUsingSha256)
+                .with_key_bits(0)
+                .generate(),
+            Err(JoseError::InvalidKey(_))
+        ));
+        assert!(matches!(
+            JsonWebKeyGenerator::for_encryption(KeyManagementAlgorithm::EcdhEs)
+                .with_okp_curve(OkpCurve::Ed25519)
+                .generate(),
+            Err(JoseError::InvalidKey(_))
+        ));
     }
 
     #[test]

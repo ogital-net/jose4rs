@@ -140,30 +140,39 @@ impl BigNum {
     }
 
     /// Concatenates two borrowed BIGNUM pointers into a fixed-width buffer.
+    /// Returns `None` if either value does not fit in `padded_len` bytes.
     ///
     /// # Safety
     /// Both pointers must point to readable BIGNUMs for the duration of this call.
-    pub(super) unsafe fn concat_padded_raw(
+    pub(super) unsafe fn try_concat_padded_raw(
+        r: *const BIGNUM,
+        s: *const BIGNUM,
+        padded_len: usize,
+    ) -> Option<Box<[u8]>> {
+        unsafe {
+            let mut buffer = Box::<[u8]>::new_uninit_slice(padded_len * 2);
+            if 1 != BN_bn2bin_padded(buffer.as_mut_ptr().cast::<u8>(), padded_len, r) {
+                return None;
+            }
+            if 1 != BN_bn2bin_padded(
+                buffer.as_mut_ptr().cast::<u8>().add(padded_len),
+                padded_len,
+                s,
+            ) {
+                return None;
+            }
+            Some(buffer.assume_init())
+        }
+    }
+
+    #[cfg(test)]
+    unsafe fn concat_padded_raw(
         r: *const BIGNUM,
         s: *const BIGNUM,
         padded_len: usize,
     ) -> Box<[u8]> {
-        unsafe {
-            let mut buffer = Box::<[u8]>::new_uninit_slice(padded_len * 2);
-            assert!(
-                1 == BN_bn2bin_padded(buffer.as_mut_ptr().cast::<u8>(), padded_len, r),
-                "BN_bn2bin_padded() failed"
-            );
-            assert!(
-                1 == BN_bn2bin_padded(
-                    buffer.as_mut_ptr().cast::<u8>().add(padded_len),
-                    padded_len,
-                    s
-                ),
-                "BN_bn2bin_padded() failed"
-            );
-            buffer.assume_init()
-        }
+        unsafe { Self::try_concat_padded_raw(r, s, padded_len) }
+            .expect("BN_bn2bin_padded() failed")
     }
 }
 

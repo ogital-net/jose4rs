@@ -33,9 +33,18 @@ impl Cbb {
                 1 == CBB_finish(self.as_mut_ptr(), &raw mut out_data, &raw mut out_len),
                 "CBB_finish() failed"
             );
-            let s = std::slice::from_raw_parts(out_data, out_len);
+            let s = if out_len == 0 || out_data.is_null() {
+                &[]
+            } else {
+                std::slice::from_raw_parts(out_data, out_len)
+            };
             let b = Box::from(s);
-            OPENSSL_free(out_data.cast());
+            if !out_data.is_null() {
+                if out_len > 0 {
+                    super::mem::cleanse(std::slice::from_raw_parts_mut(out_data, out_len));
+                }
+                OPENSSL_free(out_data.cast());
+            }
             b
         }
     }

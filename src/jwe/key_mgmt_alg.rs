@@ -142,25 +142,27 @@ impl KeyManagementAlgorithm {
         headers: &mut simd_json::owned::Value,
     ) -> Result<ContentEncryptionKeys, JoseError> {
         self.validate_key_algorithm(management_key, content_enc_alg)?;
-        let encrypt_oaep = |digest| match management_key {
+        let encrypt_rsa = |padding, digest| match management_key {
             JsonWebKey::Rsa(rsa_key) => rsa_key
                 .evp_pkey()
-                .rsa_encrypt(RsaPadding::Pkcs1Oaep, digest, cek)
+                .rsa_encrypt(padding, digest, cek)
                 .map(|encrypted_key| ContentEncryptionKeys::new(cek, encrypted_key)),
             _ => Err(JoseError::InvalidKey("invalid key type".into())),
         };
         match self {
-            KeyManagementAlgorithm::Rsa15 => {
-                let encrypted_key = match management_key {
-                    JsonWebKey::Rsa(rsa_key) => rsa_key.encrypt_pcks1_1_5(cek),
-                    _ => return Err(JoseError::InvalidKey("invalid key type".into())),
-                };
-                Ok(ContentEncryptionKeys::new(cek, encrypted_key))
+            KeyManagementAlgorithm::Rsa15 => encrypt_rsa(RsaPadding::Pkcs1, DigestAlgorithm::Sha1),
+            KeyManagementAlgorithm::RsaOaep => {
+                encrypt_rsa(RsaPadding::Pkcs1Oaep, DigestAlgorithm::Sha1)
             }
-            KeyManagementAlgorithm::RsaOaep => encrypt_oaep(DigestAlgorithm::Sha1),
-            KeyManagementAlgorithm::RsaOaep256 => encrypt_oaep(DigestAlgorithm::Sha256),
-            KeyManagementAlgorithm::RsaOaep384 => encrypt_oaep(DigestAlgorithm::Sha384),
-            KeyManagementAlgorithm::RsaOaep512 => encrypt_oaep(DigestAlgorithm::Sha512),
+            KeyManagementAlgorithm::RsaOaep256 => {
+                encrypt_rsa(RsaPadding::Pkcs1Oaep, DigestAlgorithm::Sha256)
+            }
+            KeyManagementAlgorithm::RsaOaep384 => {
+                encrypt_rsa(RsaPadding::Pkcs1Oaep, DigestAlgorithm::Sha384)
+            }
+            KeyManagementAlgorithm::RsaOaep512 => {
+                encrypt_rsa(RsaPadding::Pkcs1Oaep, DigestAlgorithm::Sha512)
+            }
             KeyManagementAlgorithm::EcdhEs => {
                 self.ecdh_es_encrypt(management_key, content_enc_alg, cek, headers, None)
             }
@@ -225,7 +227,30 @@ impl KeyManagementAlgorithm {
         };
         match self {
             KeyManagementAlgorithm::Rsa15 => {
-                return decrypt_rsa(RsaPadding::Pkcs1, DigestAlgorithm::Sha1);
+                // RFC 7518 Section 4.2 / RFC 7516 Section 11.4 (MMA mitigation):
+                // pre-generate a random CEK of the expected length and substitute
+                // it on any RSA1_5 decryption failure or CEK length mismatch so
+                // content authentication runs unconditionally and invalid
+                // ciphertexts fail uniformly.
+                let JsonWebKey::Rsa(rsa_key) = management_key else {
+                    return Err(JoseError::InvalidKey("invalid key type".into()));
+                };
+                if !rsa_key.evp_pkey().rsa().is_some_and(|r| r.is_private()) {
+                    return Err(JoseError::InvalidKey(
+                        "RSA decryption requires a private key".into(),
+                    ));
+                }
+                let expected_len = content_enc_alg.key_len();
+                let fallback = mem::Zeroizing::new(rand_bytes(expected_len));
+                return match rsa_key.evp_pkey().rsa_decrypt(
+                    RsaPadding::Pkcs1,
+                    DigestAlgorithm::Sha1,
+                    encrypted_key,
+                ) {
+                    Ok(cek) if cek.len() == expected_len => Ok(DecryptedKey::Rsa(cek)),
+                    Ok(_) | Err(JoseError::IntegrityError(_)) => Ok(DecryptedKey::Boxed(fallback)),
+                    Err(err) => Err(err),
+                };
             }
             KeyManagementAlgorithm::RsaOaep => {
                 return decrypt_rsa(RsaPadding::Pkcs1Oaep, DigestAlgorithm::Sha1);

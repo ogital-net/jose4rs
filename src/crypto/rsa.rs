@@ -3,15 +3,15 @@ use std::{marker::PhantomData, mem, ptr};
 #[cfg(feature = "aws-lc")]
 use aws_lc_sys::{
     BIGNUM, EVP_PKEY_get0_RSA, RSA, RSA_PKCS1_OAEP_PADDING, RSA_PKCS1_PADDING,
-    RSA_PKCS1_PSS_PADDING, RSA_free, RSA_get0_d, RSA_get0_dmp1, RSA_get0_dmq1, RSA_get0_e,
-    RSA_get0_iqmp, RSA_get0_n, RSA_get0_p, RSA_get0_q, RSA_new, RSA_set0_crt_params,
+    RSA_PKCS1_PSS_PADDING, RSA_check_key, RSA_free, RSA_get0_d, RSA_get0_dmp1, RSA_get0_dmq1,
+    RSA_get0_e, RSA_get0_iqmp, RSA_get0_n, RSA_get0_p, RSA_get0_q, RSA_new, RSA_set0_crt_params,
     RSA_set0_factors, RSA_set0_key,
 };
 #[cfg(all(feature = "boring", not(feature = "aws-lc")))]
 use boring_sys::{
     BIGNUM, EVP_PKEY_get0_RSA, RSA, RSA_PKCS1_OAEP_PADDING, RSA_PKCS1_PADDING,
-    RSA_PKCS1_PSS_PADDING, RSA_free, RSA_get0_d, RSA_get0_dmp1, RSA_get0_dmq1, RSA_get0_e,
-    RSA_get0_iqmp, RSA_get0_n, RSA_get0_p, RSA_get0_q, RSA_new, RSA_set0_crt_params,
+    RSA_PKCS1_PSS_PADDING, RSA_check_key, RSA_free, RSA_get0_d, RSA_get0_dmp1, RSA_get0_dmq1,
+    RSA_get0_e, RSA_get0_iqmp, RSA_get0_n, RSA_get0_p, RSA_get0_q, RSA_new, RSA_set0_crt_params,
     RSA_set0_factors, RSA_set0_key,
 };
 
@@ -101,6 +101,14 @@ impl Rsa {
         dp.manually_drop();
         dq.manually_drop();
         qi.manually_drop();
+        Ok(())
+    }
+
+    pub(crate) fn check_key(&self) -> Result<(), JoseError> {
+        if 1 != unsafe { RSA_check_key(self.0) } {
+            super::clear_error_queue();
+            return Err(JoseError::InvalidKey("invalid RSA key".into()));
+        }
         Ok(())
     }
 }

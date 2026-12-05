@@ -120,3 +120,7 @@ harness = false
 [[bench]]
 name = "jws_headers"
 harness = false
+
+[[bench]]
+name = "jws_verification"
+harness = false

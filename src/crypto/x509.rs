@@ -26,9 +26,10 @@ impl X509Cert {
         // d2i_X509() advances the input pointer, so use a local copy.
         let mut input = der.as_ptr();
         let x509 = unsafe { d2i_X509(ptr::null_mut(), &raw mut input, len) };
-        let cert = ptr::NonNull::new(x509)
-            .map(Self)
-            .ok_or_else(|| JoseError::InvalidKey("invalid X.509 certificate DER".into()))?;
+        let cert = ptr::NonNull::new(x509).map(Self).ok_or_else(|| {
+            super::clear_error_queue();
+            JoseError::InvalidKey("invalid X.509 certificate DER".into())
+        })?;
         if !ptr::eq(input, der.as_ptr_range().end) {
             return Err(JoseError::InvalidKey(
                 "trailing bytes after X.509 certificate DER".into(),
@@ -48,6 +49,9 @@ impl X509Cert {
     pub(super) fn from_pem_bio(bio: &mut Bio<'_>) -> Option<Self> {
         let x509 =
             unsafe { PEM_read_bio_X509(bio.as_mut_ptr(), ptr::null_mut(), None, ptr::null_mut()) };
+        if x509.is_null() {
+            super::clear_error_queue();
+        }
         ptr::NonNull::new(x509).map(Self)
     }
 
@@ -58,6 +62,7 @@ impl X509Cert {
     pub(crate) fn public_key(&self) -> Result<EvpPkey, JoseError> {
         let pkey = unsafe { X509_get_pubkey(self.0.as_ptr()) };
         if pkey.is_null() {
+            super::clear_error_queue();
             return Err(JoseError::InvalidKey(
                 "certificate has no usable public key".into(),
             ));

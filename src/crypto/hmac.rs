@@ -23,9 +23,6 @@ fn hmac_buf<'a>(
     if key.len() < len {
         return Err(JoseError::InvalidKey("key too small".into()));
     }
-    if key.len() > 1024 {
-        return Err(JoseError::InvalidKey("key too large".into()));
-    }
 
     let mut out_len: std::ffi::c_uint = 0;
     let ptr = unsafe {
@@ -56,12 +53,8 @@ pub(crate) struct HmacCtx(std::ptr::NonNull<HMAC_CTX>);
 
 impl HmacCtx {
     pub(crate) fn init(md: digest::Algorithm, key: &[u8]) -> Result<Self, JoseError> {
-        const KEY_MAX: usize = 1024;
         if key.len() < md.output_len() / 2 {
             return Err(JoseError::InvalidKey("key too small".into()));
-        }
-        if key.len() > KEY_MAX {
-            return Err(JoseError::InvalidKey("key too large".into()));
         }
 
         let ptr = unsafe { HMAC_CTX_new() };
@@ -120,5 +113,17 @@ mod tests {
             assert_eq!(res.len(), alg.output_len());
             assert!(!res.starts_with(&[0, 0, 0, 0]));
         }
+    }
+
+    #[test]
+    fn test_hmac_accepts_keys_over_1024_bytes() {
+        let key = rand::rand_bytes(2048);
+        let data = b"rfc 2104 allows arbitrary-length hmac keys";
+        let oneshot = hmac(digest::Algorithm::Sha256, &key, data).unwrap();
+        let mut ctx = HmacCtx::init(digest::Algorithm::Sha256, &key).unwrap();
+        ctx.update(data);
+        let mut buf = [0u8; digest::MAX_OUTPUT_LEN];
+        let streaming = ctx.finish_buf(&mut buf);
+        assert_eq!(&*oneshot, streaming);
     }
 }

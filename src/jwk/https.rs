@@ -280,8 +280,12 @@ impl<F: JwksFetcher + Clone> HttpsJwks<F> {
     ///
     /// Panics if an internal lock is poisoned.
     pub fn keys(&self) -> Result<Arc<Vec<JsonWebKey>>, JoseError> {
-        // Fast path: fresh cache.
-        {
+        self.keys_inner(false)
+    }
+
+    fn keys_inner(&self, force: bool) -> Result<Arc<Vec<JsonWebKey>>, JoseError> {
+        if !force {
+            // Fast path: fresh cache.
             let cache = self.state.cache.read().unwrap();
             let now = Instant::now();
             if cache.fresh_until.is_some_and(|t| now < t)
@@ -292,17 +296,19 @@ impl<F: JwksFetcher + Clone> HttpsJwks<F> {
         }
 
         // Slow path: refresh under a single-flight lock so only one thread
-        // fetches while others reuse the (possibly stale) snapshot.
+        // fetches while others reuse the cached snapshot.
         let _guard = self.state.refresh_lock.lock().unwrap();
 
         // Re-check after acquiring the lock: another thread may have refreshed.
         let prior = {
             let cache = self.state.cache.read().unwrap().clone();
-            let now = Instant::now();
-            if cache.fresh_until.is_some_and(|t| now < t)
-                || cache.retry_after.is_some_and(|t| now < t)
-            {
-                return Ok(cache.keys.clone());
+            if !force {
+                let now = Instant::now();
+                if cache.fresh_until.is_some_and(|t| now < t)
+                    || cache.retry_after.is_some_and(|t| now < t)
+                {
+                    return Ok(cache.keys.clone());
+                }
             }
             cache
         };
@@ -354,7 +360,10 @@ impl<F: JwksFetcher + Clone> HttpsJwks<F> {
                 if cache.generation != prior.generation {
                     return Ok(cache.keys.clone());
                 }
-                if !prior.keys.is_empty() && prior.stale_until.is_some_and(|until| now < until) {
+                if !prior.keys.is_empty()
+                    && !self.state.retain_cache_on_error.is_zero()
+                    && prior.stale_until.is_some_and(|until| now < until)
+                {
                     cache.retry_after = now
                         .checked_add(REFRESH_REPRIEVE_THRESHOLD)
                         .map(|retry| retry.min(prior.stale_until.unwrap()));
@@ -365,7 +374,8 @@ impl<F: JwksFetcher + Clone> HttpsJwks<F> {
         }
     }
 
-    /// Forces a refresh on the next [`keys`](Self::keys) call.
+    /// Forces a refresh from the endpoint without invalidating the cached keys
+    /// for concurrent readers while the fetch is in flight.
     ///
     /// # Errors
     ///
@@ -375,13 +385,7 @@ impl<F: JwksFetcher + Clone> HttpsJwks<F> {
     ///
     /// Panics if an internal lock is poisoned.
     pub fn refresh(&self) -> Result<Arc<Vec<JsonWebKey>>, JoseError> {
-        // Expire the cache, then delegate to keys() for the fetch.
-        {
-            let mut cache = self.state.cache.write().unwrap();
-            cache.fresh_until = None;
-            cache.retry_after = None;
-        }
-        self.keys()
+        self.keys_inner(true)
     }
 
     /// Returns the keys, forcing a refresh first if `kid` is not in the
@@ -499,12 +503,7 @@ impl<F: JwksFetcher + Clone> HttpsJwks<F> {
 
     /// Refreshes unconditionally, ignoring the refresh-reprieve threshold.
     fn force_refresh(&self) -> Result<Arc<Vec<JsonWebKey>>, JoseError> {
-        {
-            let mut cache = self.state.cache.write().unwrap();
-            cache.fresh_until = None;
-            cache.retry_after = None;
-        }
-        self.keys()
+        self.keys_inner(true)
     }
 
     fn fetch_and_parse(&self) -> Result<(Vec<JsonWebKey>, super::cache::CachePolicy), JoseError> {
@@ -792,6 +791,45 @@ mod tests {
         let keys = handle.join().unwrap().unwrap();
         assert_eq!(keys[0].key_id(), Some("seeded"));
         assert_eq!(jwks.keys().unwrap()[0].key_id(), Some("seeded"));
+    }
+
+    #[test]
+    fn test_refresh_does_not_stall_concurrent_readers_on_fresh_cache() {
+        struct BlockingRefreshFetcher {
+            started: mpsc::SyncSender<()>,
+            release: Mutex<mpsc::Receiver<()>>,
+        }
+
+        impl JwksFetcher for BlockingRefreshFetcher {
+            fn fetch(&self, _url: &str) -> Result<FetchResponse, JoseError> {
+                self.started.send(()).unwrap();
+                self.release.lock().unwrap().recv().unwrap();
+                Ok(FetchResponse::new(jwks_body()).with_cache_control("max-age=300"))
+            }
+        }
+
+        let (started_tx, started_rx) = mpsc::sync_channel(0);
+        let (release_tx, release_rx) = mpsc::sync_channel(0);
+        let fetcher = Arc::new(BlockingRefreshFetcher {
+            started: started_tx,
+            release: Mutex::new(release_rx),
+        });
+        let jwks = HttpsJwks::new("https://example.com/jwks", fetcher);
+        let seeded = JsonWebKey::from_json(single_jwk_json("cached")).unwrap();
+        jwks.seed(vec![seeded], Duration::from_secs(60));
+
+        let refreshing = jwks.clone();
+        let handle = std::thread::spawn(move || refreshing.refresh());
+        started_rx.recv().unwrap();
+
+        // While refresh() is blocked on the network, keys() must still return
+        // the fresh cached snapshot immediately without deadlocking.
+        let cached = jwks.keys().unwrap();
+        assert_eq!(cached[0].key_id(), Some("cached"));
+
+        release_tx.send(()).unwrap();
+        let refreshed = handle.join().unwrap().unwrap();
+        assert_eq!(refreshed[0].key_id(), Some("the key"));
     }
 
     #[test]

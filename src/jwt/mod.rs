@@ -871,10 +871,8 @@ impl Clone for JwtClaims {
 
 #[inline]
 fn timestamp(st: SystemTime) -> i64 {
-    st.duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs()
-        .cast_signed()
+    i64::try_from(st.duration_since(UNIX_EPOCH).unwrap().as_secs())
+        .expect("timestamp exceeds i64::MAX seconds")
 }
 
 #[cfg(test)]

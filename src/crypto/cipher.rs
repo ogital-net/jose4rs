@@ -168,6 +168,7 @@ impl EvpCipherCtx {
                 ciphertext.as_mut_ptr().add(end),
                 &raw mut written,
             ) {
+                super::clear_error_queue();
                 return Err(JoseError::InvalidKey("decryption failed".into()));
             }
             end += written as usize;

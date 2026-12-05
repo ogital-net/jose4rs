@@ -551,7 +551,11 @@ impl<'a> JsonWebSignature<'a> {
                 }
             },
             AlgorithmIdentifier::RsaUsingSha256 => match key {
-                JsonWebKey::Rsa(rsa_key) => Some(rsa_key.sign(input, DigestAlgorithm::Sha256)),
+                JsonWebKey::Rsa(rsa_key) => Some(
+                    rsa_key
+                        .evp_pkey()
+                        .try_sign(input, DigestAlgorithm::Sha256)?,
+                ),
                 _ => {
                     return Err(JoseError::InvalidKey(format!(
                         "invalid key type {}",
@@ -560,7 +564,11 @@ impl<'a> JsonWebSignature<'a> {
                 }
             },
             AlgorithmIdentifier::RsaUsingSha384 => match key {
-                JsonWebKey::Rsa(rsa_key) => Some(rsa_key.sign(input, DigestAlgorithm::Sha384)),
+                JsonWebKey::Rsa(rsa_key) => Some(
+                    rsa_key
+                        .evp_pkey()
+                        .try_sign(input, DigestAlgorithm::Sha384)?,
+                ),
                 _ => {
                     return Err(JoseError::InvalidKey(format!(
                         "invalid key type {}",
@@ -569,7 +577,11 @@ impl<'a> JsonWebSignature<'a> {
                 }
             },
             AlgorithmIdentifier::RsaUsingSha512 => match key {
-                JsonWebKey::Rsa(rsa_key) => Some(rsa_key.sign(input, DigestAlgorithm::Sha512)),
+                JsonWebKey::Rsa(rsa_key) => Some(
+                    rsa_key
+                        .evp_pkey()
+                        .try_sign(input, DigestAlgorithm::Sha512)?,
+                ),
                 _ => {
                     return Err(JoseError::InvalidKey(format!(
                         "invalid key type {}",
@@ -578,9 +590,13 @@ impl<'a> JsonWebSignature<'a> {
                 }
             },
             AlgorithmIdentifier::EcdsaUsingP256CurveAndSha256 => match key {
-                JsonWebKey::EllipticCurve(ec_key) => {
-                    Some(ec_key.sign(input, DigestAlgorithm::Sha256))
-                }
+                JsonWebKey::EllipticCurve(ec_key) => Some(
+                    ec_key
+                        .evp_pkey()
+                        .ec()
+                        .ok_or_else(|| JoseError::InvalidKey("underlying key is not EC".into()))?
+                        .try_sign_concatenated(input, DigestAlgorithm::Sha256)?,
+                ),
                 _ => {
                     return Err(JoseError::InvalidKey(format!(
                         "invalid key type {}",
@@ -589,9 +605,13 @@ impl<'a> JsonWebSignature<'a> {
                 }
             },
             AlgorithmIdentifier::EcdsaUsingP384CurveAndSha384 => match key {
-                JsonWebKey::EllipticCurve(ec_key) => {
-                    Some(ec_key.sign(input, DigestAlgorithm::Sha384))
-                }
+                JsonWebKey::EllipticCurve(ec_key) => Some(
+                    ec_key
+                        .evp_pkey()
+                        .ec()
+                        .ok_or_else(|| JoseError::InvalidKey("underlying key is not EC".into()))?
+                        .try_sign_concatenated(input, DigestAlgorithm::Sha384)?,
+                ),
                 _ => {
                     return Err(JoseError::InvalidKey(format!(
                         "invalid key type {}",
@@ -600,9 +620,13 @@ impl<'a> JsonWebSignature<'a> {
                 }
             },
             AlgorithmIdentifier::EcdsaUsingP521CurveAndSha512 => match key {
-                JsonWebKey::EllipticCurve(ec_key) => {
-                    Some(ec_key.sign(input, DigestAlgorithm::Sha512))
-                }
+                JsonWebKey::EllipticCurve(ec_key) => Some(
+                    ec_key
+                        .evp_pkey()
+                        .ec()
+                        .ok_or_else(|| JoseError::InvalidKey("underlying key is not EC".into()))?
+                        .try_sign_concatenated(input, DigestAlgorithm::Sha512)?,
+                ),
                 _ => {
                     return Err(JoseError::InvalidKey(format!(
                         "invalid key type {}",
@@ -612,9 +636,13 @@ impl<'a> JsonWebSignature<'a> {
             },
             #[cfg(not(feature = "boring"))]
             AlgorithmIdentifier::EcdsaUsingSecp256k1CurveAndSha256 => match key {
-                JsonWebKey::EllipticCurve(ec_key) => {
-                    Some(ec_key.sign(input, DigestAlgorithm::Sha256))
-                }
+                JsonWebKey::EllipticCurve(ec_key) => Some(
+                    ec_key
+                        .evp_pkey()
+                        .ec()
+                        .ok_or_else(|| JoseError::InvalidKey("underlying key is not EC".into()))?
+                        .try_sign_concatenated(input, DigestAlgorithm::Sha256)?,
+                ),
                 _ => {
                     return Err(JoseError::InvalidKey(format!(
                         "invalid key type {}",
@@ -632,9 +660,11 @@ impl<'a> JsonWebSignature<'a> {
                 }
             },
             AlgorithmIdentifier::RsaPssUsingSha256 => match key {
-                JsonWebKey::Rsa(rsa_key) => {
-                    Some(rsa_key.sign_rsa_pss(input, DigestAlgorithm::Sha256))
-                }
+                JsonWebKey::Rsa(rsa_key) => Some(
+                    rsa_key
+                        .evp_pkey()
+                        .try_sign_rsa_pss(input, DigestAlgorithm::Sha256)?,
+                ),
                 _ => {
                     return Err(JoseError::InvalidKey(format!(
                         "invalid key type {}",
@@ -643,9 +673,11 @@ impl<'a> JsonWebSignature<'a> {
                 }
             },
             AlgorithmIdentifier::RsaPssUsingSha384 => match key {
-                JsonWebKey::Rsa(rsa_key) => {
-                    Some(rsa_key.sign_rsa_pss(input, DigestAlgorithm::Sha384))
-                }
+                JsonWebKey::Rsa(rsa_key) => Some(
+                    rsa_key
+                        .evp_pkey()
+                        .try_sign_rsa_pss(input, DigestAlgorithm::Sha384)?,
+                ),
                 _ => {
                     return Err(JoseError::InvalidKey(format!(
                         "invalid key type {}",
@@ -654,9 +686,11 @@ impl<'a> JsonWebSignature<'a> {
                 }
             },
             AlgorithmIdentifier::RsaPssUsingSha512 => match key {
-                JsonWebKey::Rsa(rsa_key) => {
-                    Some(rsa_key.sign_rsa_pss(input, DigestAlgorithm::Sha512))
-                }
+                JsonWebKey::Rsa(rsa_key) => Some(
+                    rsa_key
+                        .evp_pkey()
+                        .try_sign_rsa_pss(input, DigestAlgorithm::Sha512)?,
+                ),
                 _ => {
                     return Err(JoseError::InvalidKey(format!(
                         "invalid key type {}",
@@ -997,6 +1031,7 @@ impl<'a> JsonWebSignature<'a> {
             .header
             .as_ref()
             .ok_or_else(|| JoseError::new("missing header"))?;
+        let payload_is_b64 = header_b64_flag(header)?;
 
         let header_json = header.encode();
 
@@ -1021,7 +1056,7 @@ impl<'a> JsonWebSignature<'a> {
         // b64=true (default): signing input is protected || '.' || b64(payload)
         // and that same buffer suffix is serialized. b64=false: the signing
         // input uses the RAW payload, and the payload may be detached.
-        let signing_input = if self.payload_is_b64 {
+        let signing_input = if payload_is_b64 {
             match self.payload {
                 Some(ref payload) => {
                     let p = base64::url_encode_append(payload.get(&self.buffer), &mut out_buffer);
@@ -1103,18 +1138,18 @@ impl<'a> JsonWebSignature<'a> {
         // check algorithm constraints
         let alg = self.get_algorithm(true)?;
 
-        if !self.payload_is_b64 {
+        let header = self
+            .header
+            .as_ref()
+            .ok_or_else(|| JoseError::new("missing header"))?;
+
+        if !self.payload_is_b64 || !header_b64_flag(header)? {
             // RFC 7797 Section 8: an unencoded payload can contain '.', which is not
             // representable in compact serialization. ACME uses flattened JSON.
             return Err(JoseError::InvalidHeader(
                 "b64=false is not supported in compact serialization; use flattened JSON".into(),
             ));
         }
-
-        let header = self
-            .header
-            .as_ref()
-            .ok_or_else(|| JoseError::new("missing header"))?;
 
         let header_json = header.encode();
 
@@ -1342,11 +1377,15 @@ impl<'a> JsonWebStructure<'a, AlgorithmIdentifier> for JsonWebSignature<'a> {
     }
 
     fn set_header_value(&mut self, name: impl Into<String>, value: simd_json::owned::Value) {
+        let name = name.into();
+        if name == "b64" {
+            self.payload_is_b64 = value.as_bool().unwrap_or(true);
+        }
         if let Some(ref mut header) = self.header {
-            header.insert(name.into(), value).unwrap();
+            header.insert(name, value).unwrap();
         } else {
             let mut header = simd_json::owned::Value::object();
-            header.insert(name.into(), value).unwrap();
+            header.insert(name, value).unwrap();
             self.header = Some(header);
         }
         self.invalidate_signature();
@@ -1838,6 +1877,51 @@ mod tests {
         jws.set_algorithm(AlgorithmIdentifier::HmacSha256);
         jws.set_b64(false);
         assert!(jws.compact_serialization(&key).is_err());
+    }
+
+    #[test]
+    fn test_set_header_value_b64_stays_in_sync_and_requires_crit() {
+        let key = JsonWebKeyGenerator::for_signature(AlgorithmIdentifier::HmacSha256)
+            .generate()
+            .unwrap();
+        let mut jws = JsonWebSignature::new();
+        jws.set_payload(b"hello");
+        jws.set_algorithm(AlgorithmIdentifier::HmacSha256);
+        jws.set_header_value("b64", simd_json::owned::Value::from(false));
+        assert!(!jws.is_payload_base64url_encoded());
+        assert!(matches!(
+            jws.compact_serialization(&key),
+            Err(JoseError::InvalidHeader(_))
+        ));
+        assert!(matches!(
+            jws.flattened_json_serialization(&key),
+            Err(JoseError::InvalidHeader(_))
+        ));
+    }
+
+    #[test]
+    fn test_signing_with_public_rsa_or_ec_key_returns_error() {
+        for alg in [
+            AlgorithmIdentifier::RsaUsingSha256,
+            AlgorithmIdentifier::RsaPssUsingSha256,
+            AlgorithmIdentifier::EcdsaUsingP256CurveAndSha256,
+        ] {
+            let public = JsonWebKeyGenerator::for_signature(alg)
+                .generate()
+                .unwrap()
+                .into_public()
+                .unwrap();
+            let mut jws = JsonWebSignature::new();
+            jws.set_payload(b"hello");
+            jws.set_algorithm(alg);
+            assert!(
+                matches!(
+                    jws.compact_serialization(&public),
+                    Err(JoseError::InvalidKey(_))
+                ),
+                "{alg}"
+            );
+        }
     }
 
     #[test]
