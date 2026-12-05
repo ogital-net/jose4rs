@@ -316,7 +316,9 @@ impl<'a> EcKeyRef<'a> {
             let sig = BigNum::try_concat_padded_raw(r, s, padded_len);
             ECDSA_SIG_free(ecdsa_sig);
             sig.ok_or_else(|| {
-                JoseError::InvalidKey("ECDSA signature does not fit the expected digest size".into())
+                JoseError::InvalidKey(
+                    "ECDSA signature does not fit the expected digest size".into(),
+                )
             })
         }
     }

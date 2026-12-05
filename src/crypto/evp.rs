@@ -497,15 +497,16 @@ impl EvpPkey {
             return false;
         }
 
-        let ok = 1 == unsafe {
-            EVP_DigestVerify(
-                md_ctx.as_mut_ptr(),
-                signature.as_ptr(),
-                signature.len(),
-                message.as_ptr(),
-                message.len(),
-            )
-        };
+        let ok = 1
+            == unsafe {
+                EVP_DigestVerify(
+                    md_ctx.as_mut_ptr(),
+                    signature.as_ptr(),
+                    signature.len(),
+                    message.as_ptr(),
+                    message.len(),
+                )
+            };
         if !ok {
             super::clear_error_queue();
         }

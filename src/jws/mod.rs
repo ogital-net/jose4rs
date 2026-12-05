@@ -598,13 +598,9 @@ impl<'a> JsonWebSignature<'a> {
         let sign_hmac = |digest| match key {
             JsonWebKey::Oct(hmac_key) => {
                 let mut buf = [0u8; crate::crypto::MAX_DIGEST_LEN];
-                let len = crate::crypto::hmac::hmac_buf(
-                    digest,
-                    hmac_key.key_bytes(),
-                    input,
-                    &mut buf,
-                )?
-                .len();
+                let len =
+                    crate::crypto::hmac::hmac_buf(digest, hmac_key.key_bytes(), input, &mut buf)?
+                        .len();
                 Ok(SignatureOutput::Inline { buf, len })
             }
             _ => Err(JoseError::InvalidKey(format!(
@@ -1126,8 +1122,9 @@ impl<'a> JsonWebSignature<'a> {
                 .payload
                 .as_ref()
                 .map_or(&[][..], |p| p.get(&self.buffer));
-            let mut signing_input =
-                Vec::with_capacity(protected_len + 1 + base64::url_encode_size(payload_bytes.len()));
+            let mut signing_input = Vec::with_capacity(
+                protected_len + 1 + base64::url_encode_size(payload_bytes.len()),
+            );
             base64::url_encode_append(header_json.as_bytes(), &mut signing_input);
             signing_input.push(b'.');
             if !payload_bytes.is_empty() {

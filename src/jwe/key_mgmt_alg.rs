@@ -177,9 +177,7 @@ impl KeyManagementAlgorithm {
                 .map(|encrypted_key| ContentEncryptionKeys::new(cek, encrypted_key)),
             _ => Err(JoseError::InvalidKey("invalid key type".into())),
         };
-        let require_headers = || {
-            headers.ok_or_else(|| JoseError::new("missing header"))
-        };
+        let require_headers = || headers.ok_or_else(|| JoseError::new("missing header"));
         match self {
             KeyManagementAlgorithm::Rsa15 => encrypt_rsa(RsaPadding::Pkcs1, DigestAlgorithm::Sha1),
             KeyManagementAlgorithm::RsaOaep => {
@@ -194,9 +192,13 @@ impl KeyManagementAlgorithm {
             KeyManagementAlgorithm::RsaOaep512 => {
                 encrypt_rsa(RsaPadding::Pkcs1Oaep, DigestAlgorithm::Sha512)
             }
-            KeyManagementAlgorithm::EcdhEs => {
-                self.ecdh_es_encrypt(management_key, content_enc_alg, cek, require_headers()?, None)
-            }
+            KeyManagementAlgorithm::EcdhEs => self.ecdh_es_encrypt(
+                management_key,
+                content_enc_alg,
+                cek,
+                require_headers()?,
+                None,
+            ),
             KeyManagementAlgorithm::EcdhEsA128Kw => self.ecdh_es_encrypt(
                 management_key,
                 content_enc_alg,
@@ -447,7 +449,10 @@ impl KeyManagementAlgorithm {
         }
     }
 
-    fn unwrap_key_inline(kek: &[u8], encrypted_key: &[u8]) -> Result<DecryptedKey<'static>, JoseError> {
+    fn unwrap_key_inline(
+        kek: &[u8],
+        encrypted_key: &[u8],
+    ) -> Result<DecryptedKey<'static>, JoseError> {
         if encrypted_key.len() <= MAX_CEK_LEN + 8 {
             let mut buf = mem::Zeroizing::new([0u8; MAX_CEK_LEN]);
             let len = aes::unwrap_key_into(kek, None, encrypted_key, &mut buf)?;
@@ -488,8 +493,13 @@ impl KeyManagementAlgorithm {
             .get_str(HeaderParameter::AgreementPartyVInfo.name())
             .unwrap_or("");
         let concat_kdf = kdf::ConcatKDF::init(DigestAlgorithm::Sha256);
-        let aeskw_key =
-            concat_kdf.kdf(&shared_secret, kek_bits, self.name(), party_u_info, party_v_info)?;
+        let aeskw_key = concat_kdf.kdf(
+            &shared_secret,
+            kek_bits,
+            self.name(),
+            party_u_info,
+            party_v_info,
+        )?;
         Self::unwrap_key_inline(&aeskw_key, encrypted_key)
     }
 

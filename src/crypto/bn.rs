@@ -171,8 +171,7 @@ impl BigNum {
         s: *const BIGNUM,
         padded_len: usize,
     ) -> Box<[u8]> {
-        unsafe { Self::try_concat_padded_raw(r, s, padded_len) }
-            .expect("BN_bn2bin_padded() failed")
+        unsafe { Self::try_concat_padded_raw(r, s, padded_len) }.expect("BN_bn2bin_padded() failed")
     }
 }
 

@@ -803,7 +803,10 @@ impl<'a> JsonWebEncryption<'a> {
 }
 
 pub(super) enum EncryptedKey {
-    Inline { buf: [u8; MAX_CEK_LEN + 8], len: usize },
+    Inline {
+        buf: [u8; MAX_CEK_LEN + 8],
+        len: usize,
+    },
     Boxed(Box<[u8]>),
 }
 
@@ -1921,7 +1924,8 @@ mod tests {
         // 1) Corrupted RSA1_5 ciphertext (invalid PKCS#1 v1.5 padding)
         let mut bad_padding = base64::url_decode(parts[1]).unwrap().into_vec();
         bad_padding[0] ^= 0x80;
-        let bad_padding_b64 = String::from_utf8(base64::url_encode(&bad_padding).into_vec()).unwrap();
+        let bad_padding_b64 =
+            String::from_utf8(base64::url_encode(&bad_padding).into_vec()).unwrap();
         let bad_padding_token = format!(
             "{}.{}.{}.{}.{}",
             parts[0], bad_padding_b64, parts[2], parts[3], parts[4]
@@ -1929,7 +1933,8 @@ mod tests {
 
         // 2) Valid PKCS#1 v1.5 padding, but wrong CEK length (32 bytes instead of 16)
         let wrong_len_ek = rsa_key.encrypt_pkcs1_1_5(&[0x42; 32]);
-        let wrong_len_b64 = String::from_utf8(base64::url_encode(&wrong_len_ek).into_vec()).unwrap();
+        let wrong_len_b64 =
+            String::from_utf8(base64::url_encode(&wrong_len_ek).into_vec()).unwrap();
         let wrong_len_token = format!(
             "{}.{}.{}.{}.{}",
             parts[0], wrong_len_b64, parts[2], parts[3], parts[4]
