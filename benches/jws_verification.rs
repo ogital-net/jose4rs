@@ -50,7 +50,7 @@ fn bench_jws_verification(c: &mut Criterion) {
                         black_box(jws)
                             .verify_signature(black_box(&public_key))
                             .unwrap()
-                    })
+                    });
                 },
             );
             c.bench_with_input(
