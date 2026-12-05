@@ -231,7 +231,7 @@ impl Algorithm {
     }
 
     #[inline]
-    pub(super) fn encrypt_output_len(self, plain_len: usize) -> usize {
+    pub(crate) fn encrypt_output_len(self, plain_len: usize) -> usize {
         plain_len + self.block_len() - (plain_len % self.block_len())
     }
 }

@@ -19,7 +19,7 @@ use simd_json::{
     ValueBuilder,
     base::{ValueAsArray as _, ValueAsScalar as _},
     derived::{MutableObject, TypedObjectValue as _, ValueObjectAccessAsScalar as _},
-    prelude::{ValueObjectAccess, Writable as _},
+    prelude::ValueObjectAccess,
 };
 
 #[cfg(all(feature = "pq-ml-dsa", feature = "aws-lc"))]
@@ -32,6 +32,79 @@ use crate::{
     jwk::{JsonWebKey, JwkAlgorithm, KeyUse},
     jwx::JsonWebStructure,
 };
+
+enum SignatureOutput {
+    None,
+    Inline {
+        buf: [u8; crate::crypto::MAX_DIGEST_LEN],
+        len: usize,
+    },
+    Boxed(Box<[u8]>),
+}
+
+impl SignatureOutput {
+    fn as_slice(&self) -> Option<&[u8]> {
+        match self {
+            Self::None => None,
+            Self::Inline { buf, len } => Some(&buf[..*len]),
+            Self::Boxed(bytes) => Some(bytes),
+        }
+    }
+}
+
+fn push_json_escaped_bytes(out: &mut Vec<u8>, value: &str) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for byte in value.bytes() {
+        match byte {
+            b'"' => out.extend_from_slice(b"\\\""),
+            b'\\' => out.extend_from_slice(b"\\\\"),
+            0x08 => out.extend_from_slice(b"\\b"),
+            0x0c => out.extend_from_slice(b"\\f"),
+            b'\n' => out.extend_from_slice(b"\\n"),
+            b'\r' => out.extend_from_slice(b"\\r"),
+            b'\t' => out.extend_from_slice(b"\\t"),
+            0x00..=0x1f => {
+                out.extend_from_slice(b"\\u00");
+                out.push(HEX[(byte >> 4) as usize]);
+                out.push(HEX[(byte & 0x0f) as usize]);
+            }
+            _ => out.push(byte),
+        }
+    }
+}
+
+fn estimated_sig_len(alg: AlgorithmIdentifier, key: &JsonWebKey) -> usize {
+    match alg {
+        AlgorithmIdentifier::None => 0,
+        AlgorithmIdentifier::HmacSha256 => 32,
+        AlgorithmIdentifier::HmacSha384 => 48,
+        AlgorithmIdentifier::HmacSha512 => 64,
+        AlgorithmIdentifier::EcdsaUsingP256CurveAndSha256 => 64,
+        AlgorithmIdentifier::EcdsaUsingP384CurveAndSha384 => 96,
+        AlgorithmIdentifier::EcdsaUsingP521CurveAndSha512 => 132,
+        #[cfg(not(feature = "boring"))]
+        AlgorithmIdentifier::EcdsaUsingSecp256k1CurveAndSha256 => 64,
+        AlgorithmIdentifier::EdDsa | AlgorithmIdentifier::Ed25519 => 64,
+        AlgorithmIdentifier::RsaUsingSha256
+        | AlgorithmIdentifier::RsaUsingSha384
+        | AlgorithmIdentifier::RsaUsingSha512
+        | AlgorithmIdentifier::RsaPssUsingSha256
+        | AlgorithmIdentifier::RsaPssUsingSha384
+        | AlgorithmIdentifier::RsaPssUsingSha512 => {
+            if let JsonWebKey::Rsa(rsa) = key {
+                rsa.key_size_bits() / 8
+            } else {
+                0
+            }
+        }
+        #[cfg(all(feature = "pq-ml-dsa", feature = "aws-lc"))]
+        AlgorithmIdentifier::MlDsa44 => 2420,
+        #[cfg(all(feature = "pq-ml-dsa", feature = "aws-lc"))]
+        AlgorithmIdentifier::MlDsa65 => 3309,
+        #[cfg(all(feature = "pq-ml-dsa", feature = "aws-lc"))]
+        AlgorithmIdentifier::MlDsa87 => 4627,
+    }
+}
 
 /// Reads the RFC 7797 `b64` flag from a parsed protected header.
 ///
@@ -512,50 +585,42 @@ impl<'a> JsonWebSignature<'a> {
         alg: AlgorithmIdentifier,
         input: &[u8],
         key: &JsonWebKey,
-    ) -> Result<Option<Box<[u8]>>, JoseError> {
+    ) -> Result<SignatureOutput, JoseError> {
         // handle 'none' algorithm: the key is irrelevant; emit an empty signature.
         if alg == AlgorithmIdentifier::None {
             let _ = (key, input); // silence unused
-            return Ok(None);
+            return Ok(SignatureOutput::None);
         }
 
         // key preflight checks
         validate_key_for_alg(key, alg)?;
 
+        let sign_hmac = |digest| match key {
+            JsonWebKey::Oct(hmac_key) => {
+                let mut buf = [0u8; crate::crypto::MAX_DIGEST_LEN];
+                let len = crate::crypto::hmac::hmac_buf(
+                    digest,
+                    hmac_key.key_bytes(),
+                    input,
+                    &mut buf,
+                )?
+                .len();
+                Ok(SignatureOutput::Inline { buf, len })
+            }
+            _ => Err(JoseError::InvalidKey(format!(
+                "invalid key type {}",
+                key.key_type()
+            ))),
+        };
+
         let sig = match alg {
-            AlgorithmIdentifier::HmacSha256 => match key {
-                JsonWebKey::Oct(hmac_key) => Some(hmac_key.sign(input, DigestAlgorithm::Sha256)?),
-                _ => {
-                    return Err(JoseError::InvalidKey(format!(
-                        "invalid key type {}",
-                        key.key_type()
-                    )));
-                }
-            },
-            AlgorithmIdentifier::HmacSha384 => match key {
-                JsonWebKey::Oct(hmac_key) => Some(hmac_key.sign(input, DigestAlgorithm::Sha384)?),
-                _ => {
-                    return Err(JoseError::InvalidKey(format!(
-                        "invalid key type {}",
-                        key.key_type()
-                    )));
-                }
-            },
-            AlgorithmIdentifier::HmacSha512 => match key {
-                JsonWebKey::Oct(hmac_key) => Some(hmac_key.sign(input, DigestAlgorithm::Sha512)?),
-                _ => {
-                    return Err(JoseError::InvalidKey(format!(
-                        "invalid key type {}",
-                        key.key_type()
-                    )));
-                }
-            },
+            AlgorithmIdentifier::HmacSha256 => return sign_hmac(DigestAlgorithm::Sha256),
+            AlgorithmIdentifier::HmacSha384 => return sign_hmac(DigestAlgorithm::Sha384),
+            AlgorithmIdentifier::HmacSha512 => return sign_hmac(DigestAlgorithm::Sha512),
             AlgorithmIdentifier::RsaUsingSha256 => match key {
-                JsonWebKey::Rsa(rsa_key) => Some(
-                    rsa_key
-                        .evp_pkey()
-                        .try_sign(input, DigestAlgorithm::Sha256)?,
-                ),
+                JsonWebKey::Rsa(rsa_key) => rsa_key
+                    .evp_pkey()
+                    .try_sign(input, DigestAlgorithm::Sha256)?,
                 _ => {
                     return Err(JoseError::InvalidKey(format!(
                         "invalid key type {}",
@@ -564,11 +629,9 @@ impl<'a> JsonWebSignature<'a> {
                 }
             },
             AlgorithmIdentifier::RsaUsingSha384 => match key {
-                JsonWebKey::Rsa(rsa_key) => Some(
-                    rsa_key
-                        .evp_pkey()
-                        .try_sign(input, DigestAlgorithm::Sha384)?,
-                ),
+                JsonWebKey::Rsa(rsa_key) => rsa_key
+                    .evp_pkey()
+                    .try_sign(input, DigestAlgorithm::Sha384)?,
                 _ => {
                     return Err(JoseError::InvalidKey(format!(
                         "invalid key type {}",
@@ -577,11 +640,9 @@ impl<'a> JsonWebSignature<'a> {
                 }
             },
             AlgorithmIdentifier::RsaUsingSha512 => match key {
-                JsonWebKey::Rsa(rsa_key) => Some(
-                    rsa_key
-                        .evp_pkey()
-                        .try_sign(input, DigestAlgorithm::Sha512)?,
-                ),
+                JsonWebKey::Rsa(rsa_key) => rsa_key
+                    .evp_pkey()
+                    .try_sign(input, DigestAlgorithm::Sha512)?,
                 _ => {
                     return Err(JoseError::InvalidKey(format!(
                         "invalid key type {}",
@@ -590,13 +651,11 @@ impl<'a> JsonWebSignature<'a> {
                 }
             },
             AlgorithmIdentifier::EcdsaUsingP256CurveAndSha256 => match key {
-                JsonWebKey::EllipticCurve(ec_key) => Some(
-                    ec_key
-                        .evp_pkey()
-                        .ec()
-                        .ok_or_else(|| JoseError::InvalidKey("underlying key is not EC".into()))?
-                        .try_sign_concatenated(input, DigestAlgorithm::Sha256)?,
-                ),
+                JsonWebKey::EllipticCurve(ec_key) => ec_key
+                    .evp_pkey()
+                    .ec()
+                    .ok_or_else(|| JoseError::InvalidKey("underlying key is not EC".into()))?
+                    .try_sign_concatenated(input, DigestAlgorithm::Sha256)?,
                 _ => {
                     return Err(JoseError::InvalidKey(format!(
                         "invalid key type {}",
@@ -605,13 +664,11 @@ impl<'a> JsonWebSignature<'a> {
                 }
             },
             AlgorithmIdentifier::EcdsaUsingP384CurveAndSha384 => match key {
-                JsonWebKey::EllipticCurve(ec_key) => Some(
-                    ec_key
-                        .evp_pkey()
-                        .ec()
-                        .ok_or_else(|| JoseError::InvalidKey("underlying key is not EC".into()))?
-                        .try_sign_concatenated(input, DigestAlgorithm::Sha384)?,
-                ),
+                JsonWebKey::EllipticCurve(ec_key) => ec_key
+                    .evp_pkey()
+                    .ec()
+                    .ok_or_else(|| JoseError::InvalidKey("underlying key is not EC".into()))?
+                    .try_sign_concatenated(input, DigestAlgorithm::Sha384)?,
                 _ => {
                     return Err(JoseError::InvalidKey(format!(
                         "invalid key type {}",
@@ -620,13 +677,11 @@ impl<'a> JsonWebSignature<'a> {
                 }
             },
             AlgorithmIdentifier::EcdsaUsingP521CurveAndSha512 => match key {
-                JsonWebKey::EllipticCurve(ec_key) => Some(
-                    ec_key
-                        .evp_pkey()
-                        .ec()
-                        .ok_or_else(|| JoseError::InvalidKey("underlying key is not EC".into()))?
-                        .try_sign_concatenated(input, DigestAlgorithm::Sha512)?,
-                ),
+                JsonWebKey::EllipticCurve(ec_key) => ec_key
+                    .evp_pkey()
+                    .ec()
+                    .ok_or_else(|| JoseError::InvalidKey("underlying key is not EC".into()))?
+                    .try_sign_concatenated(input, DigestAlgorithm::Sha512)?,
                 _ => {
                     return Err(JoseError::InvalidKey(format!(
                         "invalid key type {}",
@@ -636,13 +691,11 @@ impl<'a> JsonWebSignature<'a> {
             },
             #[cfg(not(feature = "boring"))]
             AlgorithmIdentifier::EcdsaUsingSecp256k1CurveAndSha256 => match key {
-                JsonWebKey::EllipticCurve(ec_key) => Some(
-                    ec_key
-                        .evp_pkey()
-                        .ec()
-                        .ok_or_else(|| JoseError::InvalidKey("underlying key is not EC".into()))?
-                        .try_sign_concatenated(input, DigestAlgorithm::Sha256)?,
-                ),
+                JsonWebKey::EllipticCurve(ec_key) => ec_key
+                    .evp_pkey()
+                    .ec()
+                    .ok_or_else(|| JoseError::InvalidKey("underlying key is not EC".into()))?
+                    .try_sign_concatenated(input, DigestAlgorithm::Sha256)?,
                 _ => {
                     return Err(JoseError::InvalidKey(format!(
                         "invalid key type {}",
@@ -651,7 +704,7 @@ impl<'a> JsonWebSignature<'a> {
                 }
             },
             AlgorithmIdentifier::EdDsa | AlgorithmIdentifier::Ed25519 => match key {
-                JsonWebKey::OctetKeyPair(okp) => Some(okp.sign(input)?),
+                JsonWebKey::OctetKeyPair(okp) => okp.sign(input)?,
                 _ => {
                     return Err(JoseError::InvalidKey(format!(
                         "invalid key type {}",
@@ -660,11 +713,9 @@ impl<'a> JsonWebSignature<'a> {
                 }
             },
             AlgorithmIdentifier::RsaPssUsingSha256 => match key {
-                JsonWebKey::Rsa(rsa_key) => Some(
-                    rsa_key
-                        .evp_pkey()
-                        .try_sign_rsa_pss(input, DigestAlgorithm::Sha256)?,
-                ),
+                JsonWebKey::Rsa(rsa_key) => rsa_key
+                    .evp_pkey()
+                    .try_sign_rsa_pss(input, DigestAlgorithm::Sha256)?,
                 _ => {
                     return Err(JoseError::InvalidKey(format!(
                         "invalid key type {}",
@@ -673,11 +724,9 @@ impl<'a> JsonWebSignature<'a> {
                 }
             },
             AlgorithmIdentifier::RsaPssUsingSha384 => match key {
-                JsonWebKey::Rsa(rsa_key) => Some(
-                    rsa_key
-                        .evp_pkey()
-                        .try_sign_rsa_pss(input, DigestAlgorithm::Sha384)?,
-                ),
+                JsonWebKey::Rsa(rsa_key) => rsa_key
+                    .evp_pkey()
+                    .try_sign_rsa_pss(input, DigestAlgorithm::Sha384)?,
                 _ => {
                     return Err(JoseError::InvalidKey(format!(
                         "invalid key type {}",
@@ -686,11 +735,9 @@ impl<'a> JsonWebSignature<'a> {
                 }
             },
             AlgorithmIdentifier::RsaPssUsingSha512 => match key {
-                JsonWebKey::Rsa(rsa_key) => Some(
-                    rsa_key
-                        .evp_pkey()
-                        .try_sign_rsa_pss(input, DigestAlgorithm::Sha512)?,
-                ),
+                JsonWebKey::Rsa(rsa_key) => rsa_key
+                    .evp_pkey()
+                    .try_sign_rsa_pss(input, DigestAlgorithm::Sha512)?,
                 _ => {
                     return Err(JoseError::InvalidKey(format!(
                         "invalid key type {}",
@@ -717,7 +764,7 @@ impl<'a> JsonWebSignature<'a> {
                             params.jose_name(),
                         )));
                     }
-                    Some(ml_dsa.sign(input)?)
+                    ml_dsa.sign(input)?
                 }
                 _ => {
                     return Err(JoseError::InvalidKey(format!(
@@ -728,7 +775,7 @@ impl<'a> JsonWebSignature<'a> {
             },
             _ => unreachable!("unsupported algorithm"),
         };
-        Ok(sig)
+        Ok(SignatureOutput::Boxed(sig))
     }
 
     fn get_algorithm(&self, check_constraints: bool) -> Result<AlgorithmIdentifier, JoseError> {
@@ -757,13 +804,10 @@ impl<'a> JsonWebSignature<'a> {
     }
 
     #[inline]
-    fn set_parts(
+    fn parse_protected_header(
         &mut self,
         protected_header: &[u8],
-        encoded_payload: &[u8],
-        encoded_signature: &[u8],
-        verification_input: BufferRef,
-    ) -> Result<(), JoseError> {
+    ) -> Result<(simd_json::owned::Value, bool), JoseError> {
         let header = {
             let len = self.buffer.len();
             let h = base64::url_decode_append(protected_header, &mut self.buffer)?;
@@ -785,6 +829,36 @@ impl<'a> JsonWebSignature<'a> {
         crate::jwx::check_crit(&header, &["b64"])?;
 
         let payload_is_b64 = header_b64_flag(&header)?;
+        Ok((header, payload_is_b64))
+    }
+
+    #[inline]
+    fn set_parts(
+        &mut self,
+        protected_header: &[u8],
+        encoded_payload: &[u8],
+        encoded_signature: &[u8],
+        verification_input: BufferRef,
+    ) -> Result<(), JoseError> {
+        let (header, payload_is_b64) = self.parse_protected_header(protected_header)?;
+        self.set_parts_with_header(
+            header,
+            payload_is_b64,
+            encoded_payload,
+            encoded_signature,
+            verification_input,
+        )
+    }
+
+    #[inline]
+    fn set_parts_with_header(
+        &mut self,
+        header: simd_json::owned::Value,
+        payload_is_b64: bool,
+        encoded_payload: &[u8],
+        encoded_signature: &[u8],
+        verification_input: BufferRef,
+    ) -> Result<(), JoseError> {
         let payload = if payload_is_b64 {
             base64::url_decode_append(encoded_payload, &mut self.buffer)?
         } else {
@@ -883,7 +957,8 @@ impl<'a> JsonWebSignature<'a> {
                 .header
                 .as_ref()
                 .ok_or_else(|| JoseError::new("missing header"))?;
-            base64::url_encode_append(header.encode(), &mut out);
+            let header_json = crate::jwx::encode_header(header);
+            base64::url_encode_append(header_json.as_bytes(), &mut out);
         }
         out.push(b'.');
         if let Some(ref detached) = self.detached_payload {
@@ -958,13 +1033,9 @@ impl<'a> JsonWebSignature<'a> {
             |s| Ok(s.as_bytes()),
         )?;
 
-        // Decode the protected header to learn the b64 flag before deciding
-        // whether an absent payload is acceptable.
-        let payload_is_b64 = {
-            let mut hdr_bytes = base64::url_decode(protected_header)?;
-            let hdr = simd_json::to_owned_value(hdr_bytes.as_mut()).map_err(JoseError::json)?;
-            header_b64_flag(&hdr)?
-        };
+        // Decode and validate the protected header once to learn the b64 flag
+        // before deciding whether an absent payload is acceptable.
+        let (header, payload_is_b64) = self.parse_protected_header(protected_header)?;
 
         let encoded_payload: &[u8] = match (encoded_payload, payload_is_b64) {
             (Some(p), _) => p,
@@ -982,8 +1053,9 @@ impl<'a> JsonWebSignature<'a> {
         self.buffer.extend_from_slice(encoded_payload);
         let verification_input = BufferRef::new(start, self.buffer.len());
 
-        self.set_parts(
-            protected_header,
+        self.set_parts_with_header(
+            header,
+            payload_is_b64,
             encoded_payload,
             encoded_signature,
             verification_input,
@@ -1005,11 +1077,6 @@ impl<'a> JsonWebSignature<'a> {
     /// - The header is missing
     /// - The algorithm is not set or not allowed by constraints
     /// - Signing fails
-    ///
-    /// # Panics
-    ///
-    /// Panics if the JSON value store is not an object (only possible if it
-    /// was parsed from a non-object document).
     ///
     /// # Example
     ///
@@ -1033,43 +1100,25 @@ impl<'a> JsonWebSignature<'a> {
             .ok_or_else(|| JoseError::new("missing header"))?;
         let payload_is_b64 = header_b64_flag(header)?;
 
-        let header_json = header.encode();
+        let header_json = crate::jwx::encode_header(header);
+        let protected_len = base64::url_encode_size(header_json.len());
 
-        // {
-        //     "payload":"<payload contents>",
-        //     "protected":"<integrity-protected header contents>",
-        //     "signature":"<signature contents>"
-        // }
-
-        let mut out = simd_json::owned::Value::object_with_capacity(3);
-        let mut out_buffer = Vec::new();
-        let protected = base64::url_encode_append(header_json, &mut out_buffer);
-        out_buffer.push(b'.');
-
-        // SAFETY: base64 is always valid UTF-8
-        out.insert("protected", unsafe {
-            std::str::from_utf8_unchecked(protected.get(&out_buffer))
-        })
-        .unwrap();
-
-        // Determine the signing input and the serialized "payload" member.
-        // b64=true (default): signing input is protected || '.' || b64(payload)
-        // and that same buffer suffix is serialized. b64=false: the signing
-        // input uses the RAW payload, and the payload may be detached.
-        let signing_input = if payload_is_b64 {
-            match self.payload {
-                Some(ref payload) => {
-                    let p = base64::url_encode_append(payload.get(&self.buffer), &mut out_buffer);
-                    out.insert("payload", unsafe {
-                        std::str::from_utf8_unchecked(p.get(&out_buffer))
-                    })
-                    .unwrap();
-                }
-                None => {
-                    out.insert("payload", "").unwrap();
-                }
+        // Build signing input in one buffer:
+        //   b64=true:  BASE64URL(header) || '.' || BASE64URL(payload)
+        //   b64=false: BASE64URL(header) || '.' || raw_payload
+        let (signing_input, unencoded_text) = if payload_is_b64 {
+            let payload_bytes = self
+                .payload
+                .as_ref()
+                .map_or(&[][..], |p| p.get(&self.buffer));
+            let mut signing_input =
+                Vec::with_capacity(protected_len + 1 + base64::url_encode_size(payload_bytes.len()));
+            base64::url_encode_append(header_json.as_bytes(), &mut signing_input);
+            signing_input.push(b'.');
+            if !payload_bytes.is_empty() {
+                base64::url_encode_append(payload_bytes, &mut signing_input);
             }
-            out_buffer.clone()
+            (signing_input, None)
         } else {
             let payload = self
                 .detached_payload
@@ -1080,33 +1129,62 @@ impl<'a> JsonWebSignature<'a> {
                         .map(|payload| payload.get(&self.buffer))
                 })
                 .unwrap_or_default();
-            if self.detached_payload.is_none() {
-                let text = std::str::from_utf8(payload).map_err(|_| {
+            let text = if self.detached_payload.is_none() {
+                Some(std::str::from_utf8(payload).map_err(|_| {
                     JoseError::MalformedToken(
                         "unencoded payload must be valid UTF-8 for JSON serialization".into(),
                     )
-                })?;
-                out.insert("payload", text).unwrap();
-            }
-            out_buffer.extend_from_slice(payload);
-            out_buffer.clone()
+                })?)
+            } else {
+                None
+            };
+            let mut signing_input = Vec::with_capacity(protected_len + 1 + payload.len());
+            base64::url_encode_append(header_json.as_bytes(), &mut signing_input);
+            signing_input.push(b'.');
+            signing_input.extend_from_slice(payload);
+            (signing_input, text)
         };
 
         let sig = Self::sign(alg, &signing_input, key)?;
-        match sig {
-            Some(sig) => {
-                let s = base64::url_encode_append(sig, &mut out_buffer);
-                out.insert("signature", unsafe {
-                    std::str::from_utf8_unchecked(s.get(&out_buffer))
-                })
-                .unwrap();
-            }
-            None => {
-                out.insert("signature", "").unwrap();
-            }
-        }
+        let sig_b64_len = sig
+            .as_slice()
+            .map_or(0, |s| base64::url_encode_size(s.len()));
 
-        Ok(out.encode())
+        // Emit {"protected":"...","payload":"...","signature":"..."} directly
+        // without allocating an intermediate JSON DOM.
+        let payload_json_extra = if payload_is_b64 {
+            r#","payload":"""#.len() + (signing_input.len() - protected_len - 1)
+        } else if let Some(text) = unencoded_text {
+            r#","payload":"""#.len() + text.len()
+        } else {
+            0
+        };
+        let mut json = Vec::with_capacity(
+            r#"{"protected":"","signature":""}"#.len()
+                + protected_len
+                + payload_json_extra
+                + sig_b64_len,
+        );
+        json.extend_from_slice(br#"{"protected":""#);
+        json.extend_from_slice(&signing_input[..protected_len]);
+        json.push(b'"');
+        if payload_is_b64 {
+            json.extend_from_slice(br#","payload":""#);
+            json.extend_from_slice(&signing_input[protected_len + 1..]);
+            json.push(b'"');
+        } else if let Some(text) = unencoded_text {
+            json.extend_from_slice(br#","payload":""#);
+            push_json_escaped_bytes(&mut json, text);
+            json.push(b'"');
+        }
+        json.extend_from_slice(br#","signature":""#);
+        if let Some(sig) = sig.as_slice() {
+            base64::url_encode_append(sig, &mut json);
+        }
+        json.extend_from_slice(br#""}"#);
+
+        // SAFETY: JSON punctuation, base64url bytes, and escaped UTF-8 are valid UTF-8.
+        unsafe { Ok(String::from_utf8_unchecked(json)) }
     }
 
     /// Returns the payload after verifying the signature with `key`.
@@ -1151,61 +1229,16 @@ impl<'a> JsonWebSignature<'a> {
             ));
         }
 
-        let header_json = header.encode();
+        let header_json = crate::jwx::encode_header(header);
 
-        // buffer size
-        let mut need = base64::url_encode_size(header_json.len());
-        need += 1; // '.'
-        need += base64::url_encode_size(self.payload.as_ref().map_or(0, super::BufferRef::len));
-        need += 1; // '.'
-
-        match alg {
-            AlgorithmIdentifier::None => {}
-            AlgorithmIdentifier::HmacSha256 => need += base64::url_encode_size(32),
-            AlgorithmIdentifier::HmacSha384 => need += base64::url_encode_size(48),
-            AlgorithmIdentifier::HmacSha512 => need += base64::url_encode_size(64),
-            AlgorithmIdentifier::EcdsaUsingP256CurveAndSha256 => {
-                need += base64::url_encode_size(64);
-            }
-            AlgorithmIdentifier::EcdsaUsingP384CurveAndSha384 => {
-                need += base64::url_encode_size(96);
-            }
-            AlgorithmIdentifier::EcdsaUsingP521CurveAndSha512 => {
-                need += base64::url_encode_size(132);
-            }
-            #[cfg(not(feature = "boring"))]
-            AlgorithmIdentifier::EcdsaUsingSecp256k1CurveAndSha256 => {
-                need += base64::url_encode_size(64);
-            }
-            AlgorithmIdentifier::EdDsa | AlgorithmIdentifier::Ed25519 => {
-                need += base64::url_encode_size(64);
-            }
-            AlgorithmIdentifier::RsaUsingSha256
-            | AlgorithmIdentifier::RsaUsingSha384
-            | AlgorithmIdentifier::RsaUsingSha512
-            | AlgorithmIdentifier::RsaPssUsingSha256
-            | AlgorithmIdentifier::RsaPssUsingSha384
-            | AlgorithmIdentifier::RsaPssUsingSha512 => {
-                if let JsonWebKey::Rsa(rsa) = key {
-                    need += base64::url_encode_size(rsa.key_size_bits() / 8);
-                }
-            }
-            #[cfg(all(feature = "pq-ml-dsa", feature = "aws-lc"))]
-            AlgorithmIdentifier::MlDsa44 => {
-                need += base64::url_encode_size(2420);
-            }
-            #[cfg(all(feature = "pq-ml-dsa", feature = "aws-lc"))]
-            AlgorithmIdentifier::MlDsa65 => {
-                need += base64::url_encode_size(3309);
-            }
-            #[cfg(all(feature = "pq-ml-dsa", feature = "aws-lc"))]
-            AlgorithmIdentifier::MlDsa87 => {
-                need += base64::url_encode_size(4627);
-            }
-        }
+        let need = base64::url_encode_size(header_json.len())
+            + 1
+            + base64::url_encode_size(self.payload.as_ref().map_or(0, super::BufferRef::len))
+            + 1
+            + base64::url_encode_size(estimated_sig_len(alg, key));
 
         let mut out = Vec::with_capacity(need);
-        base64::url_encode_append(header_json, &mut out);
+        base64::url_encode_append(header_json.as_bytes(), &mut out);
         out.push(b'.');
         if let Some(payload) = self.payload.as_ref() {
             base64::url_encode_append(payload.get(&self.buffer), &mut out);
@@ -1214,7 +1247,7 @@ impl<'a> JsonWebSignature<'a> {
         let sig = Self::sign(alg, &out, key)?;
         out.push(b'.');
 
-        if let Some(sig) = sig {
+        if let Some(sig) = sig.as_slice() {
             base64::url_encode_append(sig, &mut out);
         }
 
@@ -1348,12 +1381,12 @@ impl<'a> JsonWebStructure<'a, AlgorithmIdentifier> for JsonWebSignature<'a> {
                 compact_serialization.get_unchecked((delimeter_indexes[1] + 1)..),
                 compact_serialization.get_unchecked(..delimeter_indexes[1]))
             };
-        let need = std::cmp::max(
-            base64::url_decode_size(protected_header.len()),
-            verification_input.len()
-                + base64::url_decode_size(encoded_payload.len())
-                + base64::url_decode_size(encoded_signature.len()),
-        );
+        let need = verification_input.len()
+            + std::cmp::max(
+                base64::url_decode_size(protected_header.len()),
+                base64::url_decode_size(encoded_payload.len())
+                    + base64::url_decode_size(encoded_signature.len()),
+            );
         self.buffer.reserve_exact(need);
 
         let start = self.buffer.len();
@@ -1416,6 +1449,7 @@ impl Default for JsonWebSignature<'_> {
 mod tests {
     use crate::jwa::ConstraintType;
     use crate::jwk::JsonWebKeyGenerator;
+    use simd_json::prelude::Writable as _;
 
     use super::*;
 

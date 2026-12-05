@@ -24,7 +24,7 @@ use simd_json::{
     ValueBuilder,
     base::ValueAsScalar as _,
     derived::{MutableObject, TypedObjectValue as _, ValueObjectAccessAsScalar as _},
-    prelude::{ValueObjectAccess as _, Writable as _},
+    prelude::ValueObjectAccess as _,
 };
 
 use crate::{
@@ -190,14 +190,14 @@ impl<'a> JsonWebEncryption<'a> {
 
         let ciphertext_ref = self
             .ciphertext
-            .ok_or(JoseError::new("missing ciphertext"))?;
+            .ok_or_else(|| JoseError::new("missing ciphertext"))?;
         let encrypted_key_ref = self
             .encrypted_key
-            .ok_or(JoseError::new("missing encrypted key"))?;
+            .ok_or_else(|| JoseError::new("missing encrypted key"))?;
         let headers = self
             .header
             .as_ref()
-            .ok_or(JoseError::new("missing header"))?;
+            .ok_or_else(|| JoseError::new("missing header"))?;
 
         let cek = key_mgmt_alg.manage_decrypt(
             management_key,
@@ -216,13 +216,13 @@ impl<'a> JsonWebEncryption<'a> {
                 content_enc_alg.key_len()
             )));
         }
-        let iv_ref = self.iv.ok_or(JoseError::new("missing IV"))?;
+        let iv_ref = self.iv.ok_or_else(|| JoseError::new("missing IV"))?;
         let auth_tag_ref = self
             .auth_tag
-            .ok_or(JoseError::new("missing authentication tag"))?;
+            .ok_or_else(|| JoseError::new("missing authentication tag"))?;
         let aad_ref = self
             .encoded_header
-            .ok_or(JoseError::new("missing encoded header"))?;
+            .ok_or_else(|| JoseError::new("missing encoded header"))?;
 
         // The ciphertext is overwritten below, even on failure; never re-emit it.
         self.ciphertext = None;
@@ -307,7 +307,7 @@ impl<'a> JsonWebEncryption<'a> {
 
         let plaintext_ref = self
             .plaintext
-            .ok_or(JoseError::new("missing plaintext payload"))?;
+            .ok_or_else(|| JoseError::new("missing plaintext payload"))?;
 
         #[cfg(feature = "zip")]
         let compressed = match self.maybe_compress(plaintext_ref.get(&self.buffer))? {
@@ -330,22 +330,36 @@ impl<'a> JsonWebEncryption<'a> {
         let mut rand_buf = Zeroizing::new([0u8; MAX_CEK_LEN + MAX_IV_LEN]);
         crate::crypto::rand::rand_bytes_buf(&mut rand_buf[..cek_len + iv_len]);
 
-        // Key management: wrap the random CEK. This may also set header
-        // parameters (epk, iv, tag, p2s, p2c). ECDH-ES/dir derive their
-        // own CEK and ignore the random bytes.
-        let mut headers = self
-            .header
-            .clone()
-            .ok_or(JoseError::new("missing header"))?;
+        // Key management: wrap the random CEK. Only clone the header map for
+        // algorithms that mutate headers (ECDH-ES, AES-GCMKW, PBES2), so
+        // failed encryption leaves `self.header` untouched without paying for
+        // a clone on `dir`, `A*KW`, or `RSA*`.
+        let mut updated_headers = if key_mgmt_alg.modifies_headers() {
+            Some(
+                self.header
+                    .clone()
+                    .ok_or_else(|| JoseError::new("missing header"))?,
+            )
+        } else {
+            if self.header.is_none() {
+                return Err(JoseError::new("missing header"));
+            }
+            None
+        };
         let keys = key_mgmt_alg.manage_encrypt(
             management_key,
             content_enc_alg,
             &rand_buf[..cek_len],
-            &mut headers,
+            updated_headers.as_mut(),
         )?;
 
         // Serialize header JSON and base64url-encode directly into the buffer.
-        let header_json = headers.encode();
+        let header_json = crate::jwx::encode_header(
+            updated_headers
+                .as_ref()
+                .or(self.header.as_ref())
+                .ok_or_else(|| JoseError::new("missing header"))?,
+        );
         let iv = &rand_buf[cek_len..cek_len + iv_len];
 
         // For AEAD algorithms (GCM, ChaCha20) the ciphertext is the same
@@ -356,6 +370,11 @@ impl<'a> JsonWebEncryption<'a> {
                 .as_ref()
                 .map_or_else(|| plaintext_ref.len(), |bytes| bytes.len());
             let output_start = self.buffer.len();
+            let ek_len = keys.encrypted_key.as_ref().map_or(0, EncryptedKey::len);
+            let tag_len = aead_alg.max_tag_len();
+            self.buffer.reserve(
+                base64::url_encode_size(header_json.len()) + ek_len + iv_len + pt_len + tag_len,
+            );
 
             // Write all parts into the buffer in final layout order.
             let encoded_header_ref = self
@@ -367,7 +386,7 @@ impl<'a> JsonWebEncryption<'a> {
 
             if let Some(ek) = &keys.encrypted_key {
                 let start = self.buffer.len();
-                self.buffer.extend_from_slice(ek);
+                self.buffer.extend_from_slice(ek.as_slice());
                 self.encrypted_key = Some(BufferRef::new(start, self.buffer.len()));
             }
 
@@ -394,7 +413,6 @@ impl<'a> JsonWebEncryption<'a> {
             let ctx =
                 crate::crypto::aead::EvpAeadCtx::init(aead_alg, keys.content_encryption_key());
             let mut tag = [0u8; MAX_TAG_LEN];
-            let tag_len = aead_alg.max_tag_len();
             if let Err(err) = ctx.encrypt(iv, aad, ct, &mut tag[..tag_len]) {
                 self.invalidate_encryption();
                 self.buffer.truncate(output_start);
@@ -424,7 +442,7 @@ impl<'a> JsonWebEncryption<'a> {
 
             if let Some(ek) = &keys.encrypted_key {
                 let start = self.buffer.len();
-                self.buffer.extend_from_slice(ek);
+                self.buffer.extend_from_slice(ek.as_slice());
                 self.encrypted_key = Some(BufferRef::new(start, self.buffer.len()));
             }
 
@@ -441,7 +459,9 @@ impl<'a> JsonWebEncryption<'a> {
             self.auth_tag = Some(BufferRef::new(start, self.buffer.len()));
         }
 
-        self.header = Some(headers);
+        if let Some(headers) = updated_headers {
+            self.header = Some(headers);
+        }
         Ok(())
     }
 
@@ -498,18 +518,16 @@ impl<'a> JsonWebEncryption<'a> {
         encoded_ciphertext: &[u8],
         encoded_auth_tag: &[u8],
     ) -> Result<(), JoseError> {
-        let mut need = 0usize;
-        // 2 copies of the encoded header are needed since simd json de-escapes in place
-        need += encoded_header.len();
+        let mut need = encoded_header.len();
         for part in [
             encoded_header,
             encoded_encrypted_key,
             encoded_iv,
+            encoded_ciphertext,
             encoded_auth_tag,
         ] {
             need += base64::url_decode_size(part.len());
         }
-        need += base64::url_decode_size(encoded_ciphertext.len()) * 2;
 
         self.buffer.reserve(need);
 
@@ -585,11 +603,9 @@ impl<'a> JsonWebEncryption<'a> {
         &self,
         check_constraints: bool,
     ) -> Result<KeyManagementAlgorithm, JoseError> {
-        let alg = self
-            .header(HeaderParameter::Algorithm)
-            .ok_or(JoseError::InvalidAlgorithm(
-                "encryption key management algorithm header not set".into(),
-            ))?;
+        let alg = self.header(HeaderParameter::Algorithm).ok_or_else(|| {
+            JoseError::InvalidAlgorithm("encryption key management algorithm header not set".into())
+        })?;
         let alg = KeyManagementAlgorithm::try_from(alg)?;
         if check_constraints {
             self.algorithm_constraints.check_constraint(alg)?;
@@ -598,11 +614,11 @@ impl<'a> JsonWebEncryption<'a> {
     }
 
     fn get_content_enc_alg(&self) -> Result<ContentEncryptionAlgorithm, JoseError> {
-        let alg =
-            self.header(HeaderParameter::EncryptionMethod)
-                .ok_or(JoseError::InvalidAlgorithm(
-                    "content encryption header not set".into(),
-                ))?;
+        let alg = self
+            .header(HeaderParameter::EncryptionMethod)
+            .ok_or_else(|| {
+                JoseError::InvalidAlgorithm("content encryption header not set".into())
+            })?;
         ContentEncryptionAlgorithm::try_from(alg)
     }
 }
@@ -724,7 +740,7 @@ impl<'a> JsonWebEncryption<'a> {
         let encoded_header = self
             .encoded_header
             .as_ref()
-            .ok_or(JoseError::new("missing encoded header"))?
+            .ok_or_else(|| JoseError::new("missing encoded header"))?
             .get(&self.buffer);
         let encrypted_key = self
             .encrypted_key
@@ -733,17 +749,17 @@ impl<'a> JsonWebEncryption<'a> {
         let iv = self
             .iv
             .as_ref()
-            .ok_or(JoseError::new("missing IV"))?
+            .ok_or_else(|| JoseError::new("missing IV"))?
             .get(&self.buffer);
         let ciphertext = self
             .ciphertext
             .as_ref()
-            .ok_or(JoseError::new("missing ciphertext"))?
+            .ok_or_else(|| JoseError::new("missing ciphertext"))?
             .get(&self.buffer);
         let auth_tag = self
             .auth_tag
             .as_ref()
-            .ok_or(JoseError::new("missing authentication tag"))?
+            .ok_or_else(|| JoseError::new("missing authentication tag"))?
             .get(&self.buffer);
 
         let mut out = Vec::with_capacity(
@@ -770,10 +786,31 @@ impl<'a> JsonWebEncryption<'a> {
     }
 }
 
+pub(super) enum EncryptedKey {
+    Inline { buf: [u8; MAX_CEK_LEN + 8], len: usize },
+    Boxed(Box<[u8]>),
+}
+
+impl EncryptedKey {
+    pub(super) fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Inline { buf, len } => &buf[..*len],
+            Self::Boxed(bytes) => bytes,
+        }
+    }
+
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Self::Inline { len, .. } => *len,
+            Self::Boxed(bytes) => bytes.len(),
+        }
+    }
+}
+
 pub(super) struct ContentEncryptionKeys {
     cek: Zeroizing<[u8; MAX_CEK_LEN]>,
     cek_len: usize,
-    encrypted_key: Option<Box<[u8]>>,
+    encrypted_key: Option<EncryptedKey>,
 }
 
 impl ContentEncryptionKeys {
@@ -783,7 +820,24 @@ impl ContentEncryptionKeys {
         Self {
             cek: Zeroizing::new(buf),
             cek_len: cek.len(),
-            encrypted_key: Some(encrypted_key.into()),
+            encrypted_key: Some(EncryptedKey::Boxed(encrypted_key.into())),
+        }
+    }
+
+    pub(super) fn inline_encrypted(
+        cek: &[u8],
+        encrypted_key: [u8; MAX_CEK_LEN + 8],
+        len: usize,
+    ) -> Self {
+        let mut buf = [0u8; MAX_CEK_LEN];
+        buf[..cek.len()].copy_from_slice(cek);
+        Self {
+            cek: Zeroizing::new(buf),
+            cek_len: cek.len(),
+            encrypted_key: Some(EncryptedKey::Inline {
+                buf: encrypted_key,
+                len,
+            }),
         }
     }
 

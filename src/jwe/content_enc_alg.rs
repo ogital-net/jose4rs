@@ -132,7 +132,8 @@ impl ContentEncryptionAlgorithm {
         iv: &[u8],
     ) -> Result<ContentEncryptionParts, JoseError> {
         let mut ctx = AesHmacAeadCtx::init(alg, content_encryption_key);
-        let mut buf = plaintext.to_vec();
+        let mut buf = Vec::with_capacity(alg.encrypt_output_len(plaintext.len()));
+        buf.extend_from_slice(plaintext);
         let mut tag = [0u8; MAX_TAG_LEN];
         let tag_len = alg.tag_length();
         ctx.encrypt(iv, aad, &mut buf, &mut tag[..tag_len])?;

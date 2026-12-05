@@ -2,18 +2,17 @@ use crate::crypto::CipherAlgorithm;
 use crate::crypto::DigestAlgorithm;
 use crate::crypto::EvpCipherCtx;
 use crate::crypto::hmac;
-use crate::crypto::mem::{Zeroizing, crypto_memcmp};
+use crate::crypto::mem::crypto_memcmp;
 use crate::error::JoseError;
 
-pub(super) struct AesHmacAeadCtx {
+pub(super) struct AesHmacAeadCtx<'k> {
     algorithm: Algorithm,
-    key: Zeroizing<Box<[u8]>>,
+    key: &'k [u8],
     evp_cipher_ctx: EvpCipherCtx,
 }
 
-impl AesHmacAeadCtx {
-    pub(super) fn init(algorithm: Algorithm, key: &[u8]) -> Self {
-        let key = Zeroizing::new(Box::from(key));
+impl<'k> AesHmacAeadCtx<'k> {
+    pub(super) fn init(algorithm: Algorithm, key: &'k [u8]) -> Self {
         Self {
             algorithm,
             key,
@@ -196,6 +195,11 @@ impl Algorithm {
             Algorithm::Aes192CbcHmacSha384 => 24,
             Algorithm::Aes256CbcHmacSha512 => 32,
         }
+    }
+
+    #[inline]
+    pub(super) fn encrypt_output_len(self, plain_len: usize) -> usize {
+        self.cipher_algorithm().encrypt_output_len(plain_len)
     }
 }
 

@@ -61,6 +61,7 @@ impl AesKey {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn wrap_key(
     aes_key: &[u8],
     iv: Option<&[u8; 8]>,
@@ -72,17 +73,30 @@ pub(crate) fn wrap_key(
     Ok(unsafe { out.assume_init() })
 }
 
+pub(crate) fn wrap_key_into(
+    aes_key: &[u8],
+    iv: Option<&[u8; 8]>,
+    src: &[u8],
+    dst: &mut [u8],
+) -> Result<usize, JoseError> {
+    // SAFETY: `wrap_key_buf` only writes initialized bytes into `dst`.
+    let dst = unsafe {
+        std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<MaybeUninit<u8>>(), dst.len())
+    };
+    wrap_key_buf(aes_key, iv, src, dst)
+}
+
 fn wrap_key_buf(
     aes_key: &[u8],
     iv: Option<&[u8; 8]>,
     src: &[u8],
-    dst: &mut [std::mem::MaybeUninit<u8>],
+    dst: &mut [MaybeUninit<u8>],
 ) -> Result<usize, JoseError> {
-    assert!(src.len().is_multiple_of(8));
-    assert!(dst.len() >= src.len() + 8);
+    if !src.len().is_multiple_of(8) || dst.len() < src.len() + 8 {
+        return Err(JoseError::InvalidKey("invalid key length".into()));
+    }
 
     let aes_key = AesKey::for_encryption(aes_key);
-
     let len = unsafe {
         AES_wrap_key(
             aes_key.as_ptr(),
@@ -94,7 +108,10 @@ fn wrap_key_buf(
     };
     match len.try_into() {
         Ok(written) if written > 0 => Ok(written),
-        _ => Err(JoseError::new("AES key wrap failed")),
+        _ => {
+            super::clear_error_queue();
+            Err(JoseError::new("AES key wrap failed"))
+        }
     }
 }
 
@@ -112,12 +129,21 @@ pub(crate) fn unwrap_key(
     let out_len = src.len() - 8;
     let mut out = mem::ZeroizingUninit::new(Box::<[u8]>::new_uninit_slice(out_len));
     let written = unwrap_key_buf(aes_key, iv, src, out.as_mut_slice())?;
-    if written != out_len {
-        return Err(JoseError::new(
-            "AES key unwrap returned an unexpected length",
-        ));
-    }
+    debug_assert_eq!(written, out_len);
     Ok(unsafe { out.assume_init() })
+}
+
+pub(crate) fn unwrap_key_into(
+    aes_key: &[u8],
+    iv: Option<&[u8; 8]>,
+    src: &[u8],
+    dst: &mut [u8],
+) -> Result<usize, JoseError> {
+    // SAFETY: `unwrap_key_buf` only writes initialized bytes into `dst`.
+    let dst = unsafe {
+        std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<MaybeUninit<u8>>(), dst.len())
+    };
+    unwrap_key_buf(aes_key, iv, src, dst)
 }
 
 fn unwrap_key_buf(
@@ -126,8 +152,13 @@ fn unwrap_key_buf(
     src: &[u8],
     dst: &mut [MaybeUninit<u8>],
 ) -> Result<usize, JoseError> {
-    assert!(src.len().is_multiple_of(8) && src.len() > 8);
-    assert!(dst.len() >= src.len() - 8);
+    if src.len() < 16 || !src.len().is_multiple_of(8) {
+        return Err(JoseError::InvalidKey("invalid wrapped key length".into()));
+    }
+    let out_len = src.len() - 8;
+    if dst.len() < out_len {
+        return Err(JoseError::InvalidKey("invalid wrapped key length".into()));
+    }
 
     let aes_key = AesKey::for_decryption(aes_key);
     let len = unsafe {
@@ -140,10 +171,16 @@ fn unwrap_key_buf(
         )
     };
     match len.try_into() {
-        Ok(written) if written > 0 => Ok(written),
-        _ => Err(JoseError::IntegrityError(
-            "AES key unwrap failed (wrapped key integrity check failed)".into(),
+        Ok(written) if written == out_len => Ok(written),
+        Ok(written) if written > 0 => Err(JoseError::new(
+            "AES key unwrap returned an unexpected length",
         )),
+        _ => {
+            super::clear_error_queue();
+            Err(JoseError::IntegrityError(
+                "AES key unwrap failed (wrapped key integrity check failed)".into(),
+            ))
+        }
     }
 }
 

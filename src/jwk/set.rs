@@ -25,8 +25,8 @@ impl JsonWebKeySet {
     /// Individual keys that fail to parse are skipped, not treated as errors,
     /// so the resulting set may be empty (or smaller than the source array).
     pub fn from_json(json: impl AsRef<[u8]>) -> Result<Self, JoseError> {
-        let mut buf = json.as_ref().to_vec();
-        let value = simd_json::to_owned_value(&mut buf).map_err(JoseError::json)?;
+        let mut buf: Box<[u8]> = Box::from(json.as_ref());
+        let value = simd_json::to_borrowed_value(&mut buf).map_err(JoseError::json)?;
 
         let entries = value
             .get("keys")
@@ -35,7 +35,7 @@ impl JsonWebKeySet {
 
         let keys = entries
             .iter()
-            .filter_map(|key| JsonWebKey::from_value(key).ok())
+            .filter_map(|key| JsonWebKey::from_borrowed_value(key).ok())
             .collect();
 
         Ok(Self { keys })

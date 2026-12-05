@@ -182,10 +182,11 @@ impl OctetSequenceJsonWebKey {
         // signature, so verification simply fails rather than panicking. The
         // JWS layer enforces the RFC 7518 minimum key length up front, so this
         // is defense in depth for direct callers.
-        let Ok(expected) = hmac::hmac(digest, &self.oct_key, message) else {
+        let mut buf = [0u8; crate::crypto::MAX_DIGEST_LEN];
+        let Ok(expected) = hmac::hmac_buf(digest, &self.oct_key, message, &mut buf) else {
             return false;
         };
-        crypto_memcmp(&expected, signature)
+        crypto_memcmp(expected, signature)
     }
 
     pub(super) fn from_map(value: &impl GetStr) -> Result<Self, JoseError> {

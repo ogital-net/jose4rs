@@ -1,17 +1,19 @@
+use std::mem::MaybeUninit;
+
 #[cfg(feature = "aws-lc")]
 use aws_lc_sys::{
-    HMAC, HMAC_CTX, HMAC_CTX_free, HMAC_CTX_new, HMAC_Final, HMAC_Init_ex, HMAC_Update,
+    HMAC, HMAC_CTX, HMAC_CTX_cleanup, HMAC_CTX_init, HMAC_Final, HMAC_Init_ex, HMAC_Update,
 };
 #[cfg(all(feature = "boring", not(feature = "aws-lc")))]
 use boring_sys::{
-    HMAC, HMAC_CTX, HMAC_CTX_free, HMAC_CTX_new, HMAC_Final, HMAC_Init_ex, HMAC_Update,
+    HMAC, HMAC_CTX, HMAC_CTX_cleanup, HMAC_CTX_init, HMAC_Final, HMAC_Init_ex, HMAC_Update,
 };
 
 use crate::error::JoseError;
 
 use super::digest;
 
-fn hmac_buf<'a>(
+pub(crate) fn hmac_buf<'a>(
     md: digest::Algorithm,
     key: &[u8],
     data: &[u8],
@@ -49,7 +51,7 @@ pub(crate) fn hmac(md: digest::Algorithm, key: &[u8], data: &[u8]) -> Result<Box
 /// A streaming HMAC context that avoids concatenating the input into a single
 /// buffer. Useful for `MACing` several disjoint byte slices (e.g. the JWE
 /// AES-CBC-HMAC input `AAD || IV || ciphertext || AL`).
-pub(crate) struct HmacCtx(std::ptr::NonNull<HMAC_CTX>);
+pub(crate) struct HmacCtx(HMAC_CTX);
 
 impl HmacCtx {
     pub(crate) fn init(md: digest::Algorithm, key: &[u8]) -> Result<Self, JoseError> {
@@ -57,12 +59,15 @@ impl HmacCtx {
             return Err(JoseError::InvalidKey("key too small".into()));
         }
 
-        let ptr = unsafe { HMAC_CTX_new() };
-        let ctx = Self(std::ptr::NonNull::new(ptr).expect("HMAC_CTX_new() failed"));
+        let mut ctx = MaybeUninit::<HMAC_CTX>::uninit();
+        let mut ctx = unsafe {
+            HMAC_CTX_init(ctx.as_mut_ptr());
+            Self(ctx.assume_init())
+        };
 
         let res = unsafe {
             HMAC_Init_ex(
-                ctx.0.as_ptr(),
+                &raw mut ctx.0,
                 key.as_ptr().cast(),
                 key.len(),
                 md.as_ptr(),
@@ -74,13 +79,13 @@ impl HmacCtx {
     }
 
     pub(crate) fn update(&mut self, data: &[u8]) {
-        let res = unsafe { HMAC_Update(self.0.as_ptr(), data.as_ptr(), data.len()) };
+        let res = unsafe { HMAC_Update(&raw mut self.0, data.as_ptr(), data.len()) };
         assert!(res == 1, "HMAC_Update() failed");
     }
 
-    pub(crate) fn finish_buf(self, buf: &mut [u8; digest::MAX_OUTPUT_LEN]) -> &[u8] {
+    pub(crate) fn finish_buf(mut self, buf: &mut [u8; digest::MAX_OUTPUT_LEN]) -> &[u8] {
         let mut out_len: std::ffi::c_uint = 0;
-        let res = unsafe { HMAC_Final(self.0.as_ptr(), buf.as_mut_ptr(), &raw mut out_len) };
+        let res = unsafe { HMAC_Final(&raw mut self.0, buf.as_mut_ptr(), &raw mut out_len) };
         assert!(res == 1, "HMAC_Final() failed");
         &buf[..out_len as usize]
     }
@@ -88,7 +93,7 @@ impl HmacCtx {
 
 impl Drop for HmacCtx {
     fn drop(&mut self) {
-        unsafe { HMAC_CTX_free(self.0.as_ptr()) }
+        unsafe { HMAC_CTX_cleanup(&raw mut self.0) }
     }
 }
 

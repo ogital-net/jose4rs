@@ -13,9 +13,7 @@ use ec::EcJsonWebKey;
 use oct::OctetSequenceJsonWebKey;
 use okp::OkpJsonWebKey;
 use rsa::RsaJsonWebKey;
-use simd_json::{
-    base::ValueAsScalar, derived::ValueObjectAccessAsScalar as _, prelude::ValueObjectAccess,
-};
+use simd_json::{base::ValueAsScalar, prelude::ValueObjectAccess};
 
 use crate::{
     crypto::{Bio, EcCurve, EvpPkey, EvpPkeyType, RsaRef, mem::Zeroizing, rand::rand_bytes},
@@ -383,48 +381,35 @@ impl JsonWebKey {
     /// unsupported, or the key parameters are invalid for the type.
     pub fn from_json(json: impl AsRef<[u8]>) -> Result<Self, JoseError> {
         let mut json = Box::from(json.as_ref());
-
         let value = simd_json::to_borrowed_value(&mut json).map_err(JoseError::json)?;
+        Self::from_borrowed_value(&value)
+    }
 
-        let jwk = match value.get_str("kty") {
-            Some(val) => match val {
-                "RSA" => JsonWebKey::Rsa(RsaJsonWebKey::from_map(&value)?),
-                "EC" => JsonWebKey::EllipticCurve(EcJsonWebKey::from_map(&value)?),
-                "oct" => JsonWebKey::Oct(OctetSequenceJsonWebKey::from_map(&value)?),
-                "OKP" => JsonWebKey::OctetKeyPair(OkpJsonWebKey::from_map(&value)?),
-                #[cfg(all(feature = "pq-ml-dsa", feature = "aws-lc"))]
-                "AKP" => JsonWebKey::MlDsa(MlDsaJsonWebKey::from_map(&value)?),
-                _ => {
-                    return Err(JoseError::InvalidJson(
-                        "'kty' must be one of 'EC', RSA', 'OKP', 'AKP', or 'oct'".into(),
-                    ));
-                }
-            },
-            None => return Err(JoseError::InvalidJson("'kty' field missing".into())),
-        };
-
-        Ok(jwk)
+    pub(super) fn from_borrowed_value(
+        value: &simd_json::BorrowedValue<'_>,
+    ) -> Result<Self, JoseError> {
+        Self::from_map(value)
     }
 
     pub(crate) fn from_value(value: &simd_json::OwnedValue) -> Result<Self, JoseError> {
-        let jwk = match value.get_str("kty") {
-            Some(val) => match val {
-                "RSA" => JsonWebKey::Rsa(RsaJsonWebKey::from_map(value)?),
-                "EC" => JsonWebKey::EllipticCurve(EcJsonWebKey::from_map(value)?),
-                "oct" => JsonWebKey::Oct(OctetSequenceJsonWebKey::from_map(value)?),
-                "OKP" => JsonWebKey::OctetKeyPair(OkpJsonWebKey::from_map(value)?),
-                #[cfg(all(feature = "pq-ml-dsa", feature = "aws-lc"))]
-                "AKP" => JsonWebKey::MlDsa(MlDsaJsonWebKey::from_map(value)?),
-                _ => {
-                    return Err(JoseError::InvalidJson(
-                        "'kty' must be one of 'EC', RSA', 'OKP', 'AKP', or 'oct'".into(),
-                    ));
-                }
-            },
-            None => return Err(JoseError::InvalidJson("'kty' field missing".into())),
-        };
+        Self::from_map(value)
+    }
 
-        Ok(jwk)
+    fn from_map(value: &impl GetStr) -> Result<Self, JoseError> {
+        let kty = value
+            .get("kty")?
+            .ok_or_else(|| JoseError::InvalidJson("'kty' field missing".into()))?;
+        match kty {
+            "RSA" => Ok(JsonWebKey::Rsa(RsaJsonWebKey::from_map(value)?)),
+            "EC" => Ok(JsonWebKey::EllipticCurve(EcJsonWebKey::from_map(value)?)),
+            "oct" => Ok(JsonWebKey::Oct(OctetSequenceJsonWebKey::from_map(value)?)),
+            "OKP" => Ok(JsonWebKey::OctetKeyPair(OkpJsonWebKey::from_map(value)?)),
+            #[cfg(all(feature = "pq-ml-dsa", feature = "aws-lc"))]
+            "AKP" => Ok(JsonWebKey::MlDsa(MlDsaJsonWebKey::from_map(value)?)),
+            _ => Err(JoseError::InvalidJson(
+                "'kty' must be one of 'EC', RSA', 'OKP', 'AKP', or 'oct'".into(),
+            )),
+        }
     }
 
     /// Parses a JWK from a PEM-encoded private or public key.
@@ -1163,6 +1148,7 @@ impl JsonWebKeyGenerator {
 #[cfg(test)]
 mod tests {
     use crate::base64;
+    use simd_json::derived::ValueObjectAccessAsScalar as _;
 
     use super::*;
 

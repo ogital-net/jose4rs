@@ -6,7 +6,7 @@
 use crate::{error::JoseError, jwa::AlgorithmConstraints};
 use simd_json::{
     base::{ValueAsArray as _, ValueAsScalar as _},
-    prelude::ValueObjectAccess,
+    prelude::{ValueObjectAccess, Writable as _},
 };
 
 mod header_param;
@@ -161,4 +161,67 @@ pub(crate) fn check_crit(
         }
     }
     Ok(())
+}
+
+/// Serializes a JOSE protected header JSON value into a stack buffer for the
+/// common case (`<= 256` bytes), spilling to a heap `Vec<u8>` only for larger
+/// headers (e.g., headers carrying an embedded `jwk`, `epk`, or `x5c`).
+///
+/// Avoids `simd_json::Writable::encode()`'s fixed 1024-byte heap allocation on
+/// every JWS/JWE serialization.
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum EncodedHeader {
+    Inline { buf: [u8; 256], len: usize },
+    Heap(Vec<u8>),
+}
+
+impl EncodedHeader {
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Inline { buf, len } => &buf[..*len],
+            Self::Heap(vec) => vec,
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Inline { len, .. } => *len,
+            Self::Heap(vec) => vec.len(),
+        }
+    }
+}
+
+impl std::io::Write for EncodedHeader {
+    fn write(&mut self, src: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Inline { buf, len } => {
+                if *len + src.len() <= buf.len() {
+                    buf[*len..*len + src.len()].copy_from_slice(src);
+                    *len += src.len();
+                } else {
+                    let mut heap = Vec::with_capacity((*len + src.len()).max(512));
+                    heap.extend_from_slice(&buf[..*len]);
+                    heap.extend_from_slice(src);
+                    *self = Self::Heap(heap);
+                }
+            }
+            Self::Heap(vec) => vec.extend_from_slice(src),
+        }
+        Ok(src.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+pub(crate) fn encode_header(header: &simd_json::owned::Value) -> EncodedHeader {
+    let mut out = EncodedHeader::Inline {
+        buf: [0u8; 256],
+        len: 0,
+    };
+    header
+        .write(&mut out)
+        .expect("in-memory header write cannot fail");
+    out
 }

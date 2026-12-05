@@ -2,9 +2,12 @@ use std::{fmt, ops::Deref};
 
 use crate::{
     base64,
-    crypto::{DigestAlgorithm, RsaPadding, aead, aes, mem, pbkdf2, rand::rand_bytes},
+    crypto::{
+        DigestAlgorithm, RsaPadding, aead, aes, mem, pbkdf2,
+        rand::{rand_bytes, rand_bytes_buf},
+    },
     error::JoseError,
-    jwe::{ContentEncryptionAlgorithm, ContentEncryptionKeys, kdf},
+    jwe::{ContentEncryptionAlgorithm, ContentEncryptionKeys, MAX_CEK_LEN, kdf},
     jwk::{JsonWebKey, JwkAlgorithm, KeyUse},
     jwx::HeaderParameter,
 };
@@ -88,16 +91,23 @@ impl std::str::FromStr for KeyManagementAlgorithm {
     }
 }
 
-pub(super) enum DecryptedKey {
+pub(super) enum DecryptedKey<'k> {
+    Borrowed(&'k [u8]),
+    Inline {
+        buf: mem::Zeroizing<[u8; MAX_CEK_LEN]>,
+        len: usize,
+    },
     Rsa(mem::ZeroizingVec),
     Boxed(mem::Zeroizing<Box<[u8]>>),
 }
 
-impl Deref for DecryptedKey {
+impl Deref for DecryptedKey<'_> {
     type Target = [u8];
 
     fn deref(&self) -> &Self::Target {
         match self {
+            Self::Borrowed(key) => key,
+            Self::Inline { buf, len } => &buf[..*len],
             Self::Rsa(key) => key.as_slice(),
             Self::Boxed(key) => key,
         }
@@ -105,6 +115,24 @@ impl Deref for DecryptedKey {
 }
 
 impl KeyManagementAlgorithm {
+    /// Returns `true` if `manage_encrypt` inserts parameters into the JWE
+    /// protected header (`epk`, `iv`/`tag`, or `p2c`/`p2s`).
+    pub(super) fn modifies_headers(self) -> bool {
+        matches!(
+            self,
+            Self::EcdhEs
+                | Self::EcdhEsA128Kw
+                | Self::EcdhEsA192Kw
+                | Self::EcdhEsA256Kw
+                | Self::A128GcmKw
+                | Self::A192GcmKw
+                | Self::A256GcmKw
+                | Self::Pbes2Hs256A128Kw
+                | Self::Pbes2Hs384A192Kw
+                | Self::Pbes2Hs512A256Kw
+        )
+    }
+
     /// Returns the string representation of the key management algorithm.
     #[must_use]
     pub fn name(&self) -> &'static str {
@@ -139,7 +167,7 @@ impl KeyManagementAlgorithm {
         management_key: &JsonWebKey,
         content_enc_alg: ContentEncryptionAlgorithm,
         cek: &[u8],
-        headers: &mut simd_json::owned::Value,
+        headers: Option<&mut simd_json::owned::Value>,
     ) -> Result<ContentEncryptionKeys, JoseError> {
         self.validate_key_algorithm(management_key, content_enc_alg)?;
         let encrypt_rsa = |padding, digest| match management_key {
@@ -148,6 +176,9 @@ impl KeyManagementAlgorithm {
                 .rsa_encrypt(padding, digest, cek)
                 .map(|encrypted_key| ContentEncryptionKeys::new(cek, encrypted_key)),
             _ => Err(JoseError::InvalidKey("invalid key type".into())),
+        };
+        let require_headers = || {
+            headers.ok_or_else(|| JoseError::new("missing header"))
         };
         match self {
             KeyManagementAlgorithm::Rsa15 => encrypt_rsa(RsaPadding::Pkcs1, DigestAlgorithm::Sha1),
@@ -164,42 +195,75 @@ impl KeyManagementAlgorithm {
                 encrypt_rsa(RsaPadding::Pkcs1Oaep, DigestAlgorithm::Sha512)
             }
             KeyManagementAlgorithm::EcdhEs => {
-                self.ecdh_es_encrypt(management_key, content_enc_alg, cek, headers, None)
+                self.ecdh_es_encrypt(management_key, content_enc_alg, cek, require_headers()?, None)
             }
-            KeyManagementAlgorithm::EcdhEsA128Kw => {
-                self.ecdh_es_encrypt(management_key, content_enc_alg, cek, headers, Some(16))
-            }
-            KeyManagementAlgorithm::EcdhEsA192Kw => {
-                self.ecdh_es_encrypt(management_key, content_enc_alg, cek, headers, Some(24))
-            }
-            KeyManagementAlgorithm::EcdhEsA256Kw => {
-                self.ecdh_es_encrypt(management_key, content_enc_alg, cek, headers, Some(32))
-            }
+            KeyManagementAlgorithm::EcdhEsA128Kw => self.ecdh_es_encrypt(
+                management_key,
+                content_enc_alg,
+                cek,
+                require_headers()?,
+                Some(16),
+            ),
+            KeyManagementAlgorithm::EcdhEsA192Kw => self.ecdh_es_encrypt(
+                management_key,
+                content_enc_alg,
+                cek,
+                require_headers()?,
+                Some(24),
+            ),
+            KeyManagementAlgorithm::EcdhEsA256Kw => self.ecdh_es_encrypt(
+                management_key,
+                content_enc_alg,
+                cek,
+                require_headers()?,
+                Some(32),
+            ),
             KeyManagementAlgorithm::A128Kw => Self::aes_kw_encrypt(management_key, cek, 16),
             KeyManagementAlgorithm::A192Kw => Self::aes_kw_encrypt(management_key, cek, 24),
             KeyManagementAlgorithm::A256Kw => Self::aes_kw_encrypt(management_key, cek, 32),
-            KeyManagementAlgorithm::A128GcmKw => {
-                Self::aes_gcm_kw_encrypt(management_key, cek, aead::Algorithm::Aes128Gcm, headers)
-            }
-            KeyManagementAlgorithm::A192GcmKw => {
-                Self::aes_gcm_kw_encrypt(management_key, cek, aead::Algorithm::Aes192Gcm, headers)
-            }
-            KeyManagementAlgorithm::A256GcmKw => {
-                Self::aes_gcm_kw_encrypt(management_key, cek, aead::Algorithm::Aes256Gcm, headers)
-            }
-            KeyManagementAlgorithm::Pbes2Hs256A128Kw => {
-                self.pbes2_encrypt(management_key, cek, DigestAlgorithm::Sha256, 16, headers)
-            }
-            KeyManagementAlgorithm::Pbes2Hs384A192Kw => {
-                self.pbes2_encrypt(management_key, cek, DigestAlgorithm::Sha384, 24, headers)
-            }
-            KeyManagementAlgorithm::Pbes2Hs512A256Kw => {
-                self.pbes2_encrypt(management_key, cek, DigestAlgorithm::Sha512, 32, headers)
-            }
+            KeyManagementAlgorithm::A128GcmKw => Self::aes_gcm_kw_encrypt(
+                management_key,
+                cek,
+                aead::Algorithm::Aes128Gcm,
+                require_headers()?,
+            ),
+            KeyManagementAlgorithm::A192GcmKw => Self::aes_gcm_kw_encrypt(
+                management_key,
+                cek,
+                aead::Algorithm::Aes192Gcm,
+                require_headers()?,
+            ),
+            KeyManagementAlgorithm::A256GcmKw => Self::aes_gcm_kw_encrypt(
+                management_key,
+                cek,
+                aead::Algorithm::Aes256Gcm,
+                require_headers()?,
+            ),
+            KeyManagementAlgorithm::Pbes2Hs256A128Kw => self.pbes2_encrypt(
+                management_key,
+                cek,
+                DigestAlgorithm::Sha256,
+                16,
+                require_headers()?,
+            ),
+            KeyManagementAlgorithm::Pbes2Hs384A192Kw => self.pbes2_encrypt(
+                management_key,
+                cek,
+                DigestAlgorithm::Sha384,
+                24,
+                require_headers()?,
+            ),
+            KeyManagementAlgorithm::Pbes2Hs512A256Kw => self.pbes2_encrypt(
+                management_key,
+                cek,
+                DigestAlgorithm::Sha512,
+                32,
+                require_headers()?,
+            ),
             KeyManagementAlgorithm::Direct => {
                 let key_bytes = management_key
                     .key_bytes()
-                    .ok_or(JoseError::InvalidKey("invalid key type".into()))?;
+                    .ok_or_else(|| JoseError::InvalidKey("invalid key type".into()))?;
                 if key_bytes.len() != content_enc_alg.key_len() {
                     return Err(JoseError::InvalidKey(
                         "direct key length does not match content encryption algorithm".into(),
@@ -210,13 +274,13 @@ impl KeyManagementAlgorithm {
         }
     }
 
-    pub(super) fn manage_decrypt(
+    pub(super) fn manage_decrypt<'k>(
         self,
-        management_key: &JsonWebKey,
+        management_key: &'k JsonWebKey,
         content_enc_alg: ContentEncryptionAlgorithm,
         encrypted_key: &[u8],
         headers: &simd_json::owned::Value,
-    ) -> Result<DecryptedKey, JoseError> {
+    ) -> Result<DecryptedKey<'k>, JoseError> {
         self.validate_key_algorithm(management_key, content_enc_alg)?;
         let decrypt_rsa = |padding, digest| match management_key {
             JsonWebKey::Rsa(rsa_key) => rsa_key
@@ -241,28 +305,32 @@ impl KeyManagementAlgorithm {
                     ));
                 }
                 let expected_len = content_enc_alg.key_len();
-                let fallback = mem::Zeroizing::new(rand_bytes(expected_len));
-                return match rsa_key.evp_pkey().rsa_decrypt(
+                let mut fallback = mem::Zeroizing::new([0u8; MAX_CEK_LEN]);
+                rand_bytes_buf(&mut fallback[..expected_len]);
+                match rsa_key.evp_pkey().rsa_decrypt(
                     RsaPadding::Pkcs1,
                     DigestAlgorithm::Sha1,
                     encrypted_key,
                 ) {
                     Ok(cek) if cek.len() == expected_len => Ok(DecryptedKey::Rsa(cek)),
-                    Ok(_) | Err(JoseError::IntegrityError(_)) => Ok(DecryptedKey::Boxed(fallback)),
+                    Ok(_) | Err(JoseError::IntegrityError(_)) => Ok(DecryptedKey::Inline {
+                        buf: fallback,
+                        len: expected_len,
+                    }),
                     Err(err) => Err(err),
-                };
+                }
             }
             KeyManagementAlgorithm::RsaOaep => {
-                return decrypt_rsa(RsaPadding::Pkcs1Oaep, DigestAlgorithm::Sha1);
+                decrypt_rsa(RsaPadding::Pkcs1Oaep, DigestAlgorithm::Sha1)
             }
             KeyManagementAlgorithm::RsaOaep256 => {
-                return decrypt_rsa(RsaPadding::Pkcs1Oaep, DigestAlgorithm::Sha256);
+                decrypt_rsa(RsaPadding::Pkcs1Oaep, DigestAlgorithm::Sha256)
             }
             KeyManagementAlgorithm::RsaOaep384 => {
-                return decrypt_rsa(RsaPadding::Pkcs1Oaep, DigestAlgorithm::Sha384);
+                decrypt_rsa(RsaPadding::Pkcs1Oaep, DigestAlgorithm::Sha384)
             }
             KeyManagementAlgorithm::RsaOaep512 => {
-                return decrypt_rsa(RsaPadding::Pkcs1Oaep, DigestAlgorithm::Sha512);
+                decrypt_rsa(RsaPadding::Pkcs1Oaep, DigestAlgorithm::Sha512)
             }
             KeyManagementAlgorithm::EcdhEs => {
                 // RFC 7516 Section 5.2 step 6: for direct key agreement the JWE
@@ -304,256 +372,66 @@ impl KeyManagementAlgorithm {
                     .get_str(HeaderParameter::AgreementPartyVInfo.name())
                     .unwrap_or("");
                 let concat_kdf = kdf::ConcatKDF::init(DigestAlgorithm::Sha256);
-                concat_kdf.kdf(
-                    &shared_secret,
-                    content_enc_alg.key_len() * 8,
-                    content_enc_alg.name(),
-                    party_u_info,
-                    party_v_info,
-                )
+                concat_kdf
+                    .kdf(
+                        &shared_secret,
+                        content_enc_alg.key_len() * 8,
+                        content_enc_alg.name(),
+                        party_u_info,
+                        party_v_info,
+                    )
+                    .map(DecryptedKey::Boxed)
             }
             KeyManagementAlgorithm::EcdhEsA128Kw => {
-                let epk = headers
-                    .get(HeaderParameter::EphemeralPublicKey.name())
-                    .ok_or_else(|| {
-                        JoseError::InvalidHeader("missing 'epk' header parameter".into())
-                    })?;
-                let epk = JsonWebKey::from_value(epk)?;
-
-                let private_key = match management_key {
-                    JsonWebKey::EllipticCurve(ec) => ec.evp_pkey(),
-                    JsonWebKey::OctetKeyPair(okp) => okp.evp_pkey(),
-                    _ => return Err(JoseError::InvalidKey("invalid key type".into())),
-                };
-                let public_key = match &epk {
-                    JsonWebKey::EllipticCurve(ec) => ec.evp_pkey(),
-                    JsonWebKey::OctetKeyPair(okp) => okp.evp_pkey(),
-                    _ => return Err(JoseError::InvalidKey("invalid key type".into())),
-                };
-                // derive() handles curve and parameter validation
-                let shared_secret = private_key.derive(public_key)?;
-                let party_u_info = headers
-                    .get_str(HeaderParameter::AgreementPartyUInfo.name())
-                    .unwrap_or("");
-                let party_v_info = headers
-                    .get_str(HeaderParameter::AgreementPartyVInfo.name())
-                    .unwrap_or("");
-                let concat_kdf = kdf::ConcatKDF::init(DigestAlgorithm::Sha256);
-                let aeskw_key =
-                    concat_kdf.kdf(&shared_secret, 128, self.name(), party_u_info, party_v_info)?;
-                aes::unwrap_key(&aeskw_key, None, encrypted_key)
+                self.ecdh_es_kw_decrypt(management_key, encrypted_key, headers, 128)
             }
             KeyManagementAlgorithm::EcdhEsA192Kw => {
-                let epk = headers
-                    .get(HeaderParameter::EphemeralPublicKey.name())
-                    .ok_or_else(|| {
-                        JoseError::InvalidHeader("missing 'epk' header parameter".into())
-                    })?;
-                let epk = JsonWebKey::from_value(epk)?;
-
-                let private_key = match management_key {
-                    JsonWebKey::EllipticCurve(ec) => ec.evp_pkey(),
-                    JsonWebKey::OctetKeyPair(okp) => okp.evp_pkey(),
-                    _ => return Err(JoseError::InvalidKey("invalid key type".into())),
-                };
-                let public_key = match &epk {
-                    JsonWebKey::EllipticCurve(ec) => ec.evp_pkey(),
-                    JsonWebKey::OctetKeyPair(okp) => okp.evp_pkey(),
-                    _ => return Err(JoseError::InvalidKey("invalid key type".into())),
-                };
-                // derive() handles curve and parameter validation
-                let shared_secret = private_key.derive(public_key)?;
-                let party_u_info = headers
-                    .get_str(HeaderParameter::AgreementPartyUInfo.name())
-                    .unwrap_or("");
-                let party_v_info = headers
-                    .get_str(HeaderParameter::AgreementPartyVInfo.name())
-                    .unwrap_or("");
-                let concat_kdf = kdf::ConcatKDF::init(DigestAlgorithm::Sha256);
-                let aeskw_key =
-                    concat_kdf.kdf(&shared_secret, 192, self.name(), party_u_info, party_v_info)?;
-                aes::unwrap_key(&aeskw_key, None, encrypted_key)
+                self.ecdh_es_kw_decrypt(management_key, encrypted_key, headers, 192)
             }
             KeyManagementAlgorithm::EcdhEsA256Kw => {
-                let epk = headers
-                    .get(HeaderParameter::EphemeralPublicKey.name())
-                    .ok_or_else(|| {
-                        JoseError::InvalidHeader("missing 'epk' header parameter".into())
-                    })?;
-                let epk = JsonWebKey::from_value(epk)?;
-
-                let private_key = match management_key {
-                    JsonWebKey::EllipticCurve(ec) => ec.evp_pkey(),
-                    JsonWebKey::OctetKeyPair(okp) => okp.evp_pkey(),
-                    _ => return Err(JoseError::InvalidKey("invalid key type".into())),
-                };
-                let public_key = match &epk {
-                    JsonWebKey::EllipticCurve(ec) => ec.evp_pkey(),
-                    JsonWebKey::OctetKeyPair(okp) => okp.evp_pkey(),
-                    _ => return Err(JoseError::InvalidKey("invalid key type".into())),
-                };
-                // derive() handles curve and parameter validation
-                let shared_secret = private_key.derive(public_key)?;
-                let party_u_info = headers
-                    .get_str(HeaderParameter::AgreementPartyUInfo.name())
-                    .unwrap_or("");
-                let party_v_info = headers
-                    .get_str(HeaderParameter::AgreementPartyVInfo.name())
-                    .unwrap_or("");
-                let concat_kdf = kdf::ConcatKDF::init(DigestAlgorithm::Sha256);
-                let aeskw_key =
-                    concat_kdf.kdf(&shared_secret, 256, self.name(), party_u_info, party_v_info)?;
-                aes::unwrap_key(&aeskw_key, None, encrypted_key)
+                self.ecdh_es_kw_decrypt(management_key, encrypted_key, headers, 256)
             }
             KeyManagementAlgorithm::A128Kw => {
-                let key_bytes = management_key
-                    .key_bytes()
-                    .ok_or(JoseError::InvalidKey("invalid key type".into()))?;
-                if key_bytes.len() != 16 {
-                    return Err(JoseError::InvalidKey("invalid key length".into()));
-                }
-                // The wrapped key is the CEK plus 8 bytes of integrity check;
-                // the CEK length depends on the content-encryption algorithm.
-                if encrypted_key.len() < 16 || !encrypted_key.len().is_multiple_of(8) {
-                    return Err(JoseError::InvalidKey("invalid encrypted key".into()));
-                }
-                aes::unwrap_key(key_bytes, None, encrypted_key)
+                Self::aes_kw_decrypt(management_key, encrypted_key, 16)
             }
             KeyManagementAlgorithm::A192Kw => {
-                let key_bytes = management_key
-                    .key_bytes()
-                    .ok_or(JoseError::InvalidKey("invalid key type".into()))?;
-                if key_bytes.len() != 24 {
-                    return Err(JoseError::InvalidKey("invalid key length".into()));
-                }
-                if encrypted_key.len() < 16 || !encrypted_key.len().is_multiple_of(8) {
-                    return Err(JoseError::InvalidKey("invalid encrypted key".into()));
-                }
-                aes::unwrap_key(key_bytes, None, encrypted_key)
+                Self::aes_kw_decrypt(management_key, encrypted_key, 24)
             }
             KeyManagementAlgorithm::A256Kw => {
-                let key_bytes = management_key
-                    .key_bytes()
-                    .ok_or(JoseError::InvalidKey("invalid key type".into()))?;
-                if key_bytes.len() != 32 {
-                    return Err(JoseError::InvalidKey("invalid key length".into()));
-                }
-                if encrypted_key.len() < 16 || !encrypted_key.len().is_multiple_of(8) {
-                    return Err(JoseError::InvalidKey("invalid encrypted key".into()));
-                }
-                aes::unwrap_key(key_bytes, None, encrypted_key)
+                Self::aes_kw_decrypt(management_key, encrypted_key, 32)
             }
-            KeyManagementAlgorithm::A128GcmKw => {
-                let key_bytes = management_key
-                    .key_bytes()
-                    .ok_or(JoseError::InvalidKey("invalid key type".into()))?;
-                let encoded_iv = headers
-                    .get_str(HeaderParameter::InitializationVector.name())
-                    .ok_or_else(|| JoseError::InvalidHeader("missing IV header param".into()))?;
-                let encoded_tag = headers
-                    .get_str(HeaderParameter::AuthenticationTag.name())
-                    .ok_or_else(|| {
-                        JoseError::InvalidHeader("missing authentication tag header param".into())
-                    })?;
-                let iv = base64::url_decode(encoded_iv)?;
-                let tag = base64::url_decode(encoded_tag)?;
-
-                let alg = aead::Algorithm::Aes128Gcm;
-                if key_bytes.len() != alg.key_len() {
-                    return Err(JoseError::InvalidKey("invalid key length".into()));
-                }
-                if iv.len() != alg.iv_len() {
-                    return Err(JoseError::InvalidKey("invalid IV length".into()));
-                }
-                // RFC 7518 Section 4.7 fixes the GCMKW authentication tag at 128 bits.
-                if tag.len() != alg.max_tag_len() {
-                    return Err(JoseError::InvalidKey(
-                        "invalid authentication tag length".into(),
-                    ));
-                }
-                let mut out = mem::Zeroizing::new(Box::from(encrypted_key));
-                let ctx = aead::EvpAeadCtx::init(alg, key_bytes);
-                ctx.decrypt(&iv, &[], &mut out, &tag)?;
-                Ok(out)
-            }
-            KeyManagementAlgorithm::A192GcmKw => {
-                let key_bytes = management_key
-                    .key_bytes()
-                    .ok_or(JoseError::InvalidKey("invalid key type".into()))?;
-                let encoded_iv = headers
-                    .get_str(HeaderParameter::InitializationVector.name())
-                    .ok_or_else(|| JoseError::InvalidHeader("missing IV header param".into()))?;
-                let encoded_tag = headers
-                    .get_str(HeaderParameter::AuthenticationTag.name())
-                    .ok_or_else(|| {
-                        JoseError::InvalidHeader("missing authentication tag header param".into())
-                    })?;
-                let iv = base64::url_decode(encoded_iv)?;
-                let tag = base64::url_decode(encoded_tag)?;
-
-                let alg = aead::Algorithm::Aes192Gcm;
-                if key_bytes.len() != alg.key_len() {
-                    return Err(JoseError::InvalidKey("invalid key length".into()));
-                }
-                if iv.len() != alg.iv_len() {
-                    return Err(JoseError::InvalidKey("invalid IV length".into()));
-                }
-                if tag.len() != alg.max_tag_len() {
-                    return Err(JoseError::InvalidKey(
-                        "invalid authentication tag length".into(),
-                    ));
-                }
-                let mut out = mem::Zeroizing::new(Box::from(encrypted_key));
-                let ctx = aead::EvpAeadCtx::init(alg, key_bytes);
-                ctx.decrypt(&iv, &[], &mut out, &tag)?;
-                Ok(out)
-            }
-            KeyManagementAlgorithm::A256GcmKw => {
-                let key_bytes = management_key
-                    .key_bytes()
-                    .ok_or(JoseError::InvalidKey("invalid key type".into()))?;
-                let encoded_iv = headers
-                    .get_str(HeaderParameter::InitializationVector.name())
-                    .ok_or_else(|| JoseError::InvalidHeader("missing IV header param".into()))?;
-                let encoded_tag = headers
-                    .get_str(HeaderParameter::AuthenticationTag.name())
-                    .ok_or_else(|| {
-                        JoseError::InvalidHeader("missing authentication tag header param".into())
-                    })?;
-                let iv = base64::url_decode(encoded_iv)?;
-                let tag = base64::url_decode(encoded_tag)?;
-
-                let alg = aead::Algorithm::Aes256Gcm;
-                if key_bytes.len() != alg.key_len() {
-                    return Err(JoseError::InvalidKey("invalid key length".into()));
-                }
-                if iv.len() != alg.iv_len() {
-                    return Err(JoseError::InvalidKey("invalid IV length".into()));
-                }
-                if tag.len() != alg.max_tag_len() {
-                    return Err(JoseError::InvalidKey(
-                        "invalid authentication tag length".into(),
-                    ));
-                }
-                let mut out = mem::Zeroizing::new(Box::from(encrypted_key));
-                let ctx = aead::EvpAeadCtx::init(alg, key_bytes);
-                ctx.decrypt(&iv, &[], &mut out, &tag)?;
-                Ok(out)
-            }
+            KeyManagementAlgorithm::A128GcmKw => Self::aes_gcm_kw_decrypt(
+                management_key,
+                encrypted_key,
+                headers,
+                aead::Algorithm::Aes128Gcm,
+            ),
+            KeyManagementAlgorithm::A192GcmKw => Self::aes_gcm_kw_decrypt(
+                management_key,
+                encrypted_key,
+                headers,
+                aead::Algorithm::Aes192Gcm,
+            ),
+            KeyManagementAlgorithm::A256GcmKw => Self::aes_gcm_kw_decrypt(
+                management_key,
+                encrypted_key,
+                headers,
+                aead::Algorithm::Aes256Gcm,
+            ),
             KeyManagementAlgorithm::Pbes2Hs256A128Kw => {
                 let kek =
                     self.derive_pbes2_key(management_key, headers, DigestAlgorithm::Sha256, 16)?;
-                aes::unwrap_key(&kek, None, encrypted_key)
+                Self::unwrap_key_inline(&kek, encrypted_key)
             }
             KeyManagementAlgorithm::Pbes2Hs384A192Kw => {
                 let kek =
                     self.derive_pbes2_key(management_key, headers, DigestAlgorithm::Sha384, 24)?;
-                aes::unwrap_key(&kek, None, encrypted_key)
+                Self::unwrap_key_inline(&kek, encrypted_key)
             }
             KeyManagementAlgorithm::Pbes2Hs512A256Kw => {
                 let kek =
                     self.derive_pbes2_key(management_key, headers, DigestAlgorithm::Sha512, 32)?;
-                aes::unwrap_key(&kek, None, encrypted_key)
+                Self::unwrap_key_inline(&kek, encrypted_key)
             }
             KeyManagementAlgorithm::Direct => {
                 if !encrypted_key.is_empty() {
@@ -563,11 +441,121 @@ impl KeyManagementAlgorithm {
                 }
                 let key_bytes = management_key
                     .key_bytes()
-                    .ok_or(JoseError::InvalidKey("invalid key type".into()))?;
-                Ok(mem::Zeroizing::new(Box::from(key_bytes)))
+                    .ok_or_else(|| JoseError::InvalidKey("invalid key type".into()))?;
+                Ok(DecryptedKey::Borrowed(key_bytes))
             }
         }
-        .map(DecryptedKey::Boxed)
+    }
+
+    fn unwrap_key_inline(kek: &[u8], encrypted_key: &[u8]) -> Result<DecryptedKey<'static>, JoseError> {
+        if encrypted_key.len() <= MAX_CEK_LEN + 8 {
+            let mut buf = mem::Zeroizing::new([0u8; MAX_CEK_LEN]);
+            let len = aes::unwrap_key_into(kek, None, encrypted_key, &mut buf)?;
+            Ok(DecryptedKey::Inline { buf, len })
+        } else {
+            aes::unwrap_key(kek, None, encrypted_key).map(DecryptedKey::Boxed)
+        }
+    }
+
+    fn ecdh_es_kw_decrypt(
+        self,
+        management_key: &JsonWebKey,
+        encrypted_key: &[u8],
+        headers: &simd_json::owned::Value,
+        kek_bits: usize,
+    ) -> Result<DecryptedKey<'static>, JoseError> {
+        let epk = headers
+            .get(HeaderParameter::EphemeralPublicKey.name())
+            .ok_or_else(|| JoseError::InvalidHeader("missing 'epk' header parameter".into()))?;
+        let epk = JsonWebKey::from_value(epk)?;
+
+        let private_key = match management_key {
+            JsonWebKey::EllipticCurve(ec) => ec.evp_pkey(),
+            JsonWebKey::OctetKeyPair(okp) => okp.evp_pkey(),
+            _ => return Err(JoseError::InvalidKey("invalid key type".into())),
+        };
+        let public_key = match &epk {
+            JsonWebKey::EllipticCurve(ec) => ec.evp_pkey(),
+            JsonWebKey::OctetKeyPair(okp) => okp.evp_pkey(),
+            _ => return Err(JoseError::InvalidKey("invalid key type".into())),
+        };
+        // derive() handles curve and parameter validation
+        let shared_secret = private_key.derive(public_key)?;
+        let party_u_info = headers
+            .get_str(HeaderParameter::AgreementPartyUInfo.name())
+            .unwrap_or("");
+        let party_v_info = headers
+            .get_str(HeaderParameter::AgreementPartyVInfo.name())
+            .unwrap_or("");
+        let concat_kdf = kdf::ConcatKDF::init(DigestAlgorithm::Sha256);
+        let aeskw_key =
+            concat_kdf.kdf(&shared_secret, kek_bits, self.name(), party_u_info, party_v_info)?;
+        Self::unwrap_key_inline(&aeskw_key, encrypted_key)
+    }
+
+    fn aes_kw_decrypt(
+        management_key: &JsonWebKey,
+        encrypted_key: &[u8],
+        kek_len: usize,
+    ) -> Result<DecryptedKey<'static>, JoseError> {
+        let key_bytes = management_key
+            .key_bytes()
+            .ok_or_else(|| JoseError::InvalidKey("invalid key type".into()))?;
+        if key_bytes.len() != kek_len {
+            return Err(JoseError::InvalidKey("invalid key length".into()));
+        }
+        // The wrapped key is the CEK plus 8 bytes of integrity check;
+        // the CEK length depends on the content-encryption algorithm.
+        if encrypted_key.len() < 16 || !encrypted_key.len().is_multiple_of(8) {
+            return Err(JoseError::InvalidKey("invalid encrypted key".into()));
+        }
+        Self::unwrap_key_inline(key_bytes, encrypted_key)
+    }
+
+    fn aes_gcm_kw_decrypt(
+        management_key: &JsonWebKey,
+        encrypted_key: &[u8],
+        headers: &simd_json::owned::Value,
+        alg: aead::Algorithm,
+    ) -> Result<DecryptedKey<'static>, JoseError> {
+        let key_bytes = management_key
+            .key_bytes()
+            .ok_or_else(|| JoseError::InvalidKey("invalid key type".into()))?;
+        let encoded_iv = headers
+            .get_str(HeaderParameter::InitializationVector.name())
+            .ok_or_else(|| JoseError::InvalidHeader("missing IV header param".into()))?;
+        let encoded_tag = headers
+            .get_str(HeaderParameter::AuthenticationTag.name())
+            .ok_or_else(|| {
+                JoseError::InvalidHeader("missing authentication tag header param".into())
+            })?;
+        let iv = base64::url_decode(encoded_iv)?;
+        let tag = base64::url_decode(encoded_tag)?;
+
+        if key_bytes.len() != alg.key_len() {
+            return Err(JoseError::InvalidKey("invalid key length".into()));
+        }
+        if iv.len() != alg.iv_len() {
+            return Err(JoseError::InvalidKey("invalid IV length".into()));
+        }
+        // RFC 7518 Section 4.7 fixes the GCMKW authentication tag at 128 bits.
+        if tag.len() != alg.max_tag_len() {
+            return Err(JoseError::InvalidKey(
+                "invalid authentication tag length".into(),
+            ));
+        }
+        let ctx = aead::EvpAeadCtx::init(alg, key_bytes);
+        if encrypted_key.len() <= MAX_CEK_LEN {
+            let mut buf = mem::Zeroizing::new([0u8; MAX_CEK_LEN]);
+            let len = encrypted_key.len();
+            buf[..len].copy_from_slice(encrypted_key);
+            ctx.decrypt(&iv, &[], &mut buf[..len], &tag)?;
+            Ok(DecryptedKey::Inline { buf, len })
+        } else {
+            let mut out = mem::Zeroizing::new(Box::from(encrypted_key));
+            ctx.decrypt(&iv, &[], &mut out, &tag)?;
+            Ok(DecryptedKey::Boxed(out))
+        }
     }
 
     fn validate_key_algorithm(
@@ -642,7 +630,7 @@ impl KeyManagementAlgorithm {
     ) -> Result<mem::Zeroizing<Box<[u8]>>, JoseError> {
         let password = management_key
             .key_bytes()
-            .ok_or(JoseError::InvalidKey("invalid key type".into()))?;
+            .ok_or_else(|| JoseError::InvalidKey("invalid key type".into()))?;
 
         let iteration_count = Self::pbes2_iteration_count(headers)?
             .ok_or_else(|| JoseError::InvalidHeader("missing 'p2c' header parameter".into()))?;
@@ -677,12 +665,13 @@ impl KeyManagementAlgorithm {
     ) -> Result<ContentEncryptionKeys, JoseError> {
         let key_bytes = management_key
             .key_bytes()
-            .ok_or(JoseError::InvalidKey("invalid key type".into()))?;
+            .ok_or_else(|| JoseError::InvalidKey("invalid key type".into()))?;
         if key_bytes.len() != kek_len {
             return Err(JoseError::InvalidKey("invalid key length".into()));
         }
-        let encrypted_key = aes::wrap_key(key_bytes, None, cek)?;
-        Ok(ContentEncryptionKeys::new(cek, encrypted_key))
+        let mut buf = [0u8; MAX_CEK_LEN + 8];
+        let written = aes::wrap_key_into(key_bytes, None, cek, &mut buf)?;
+        Ok(ContentEncryptionKeys::inline_encrypted(cek, buf, written))
     }
 
     fn aes_gcm_kw_encrypt(
@@ -693,29 +682,36 @@ impl KeyManagementAlgorithm {
     ) -> Result<ContentEncryptionKeys, JoseError> {
         let key_bytes = management_key
             .key_bytes()
-            .ok_or(JoseError::InvalidKey("invalid key type".into()))?;
+            .ok_or_else(|| JoseError::InvalidKey("invalid key type".into()))?;
         if key_bytes.len() != alg.key_len() {
             return Err(JoseError::InvalidKey("invalid key length".into()));
         }
 
-        let iv = rand_bytes(alg.iv_len());
-        let mut tag = vec![0u8; alg.max_tag_len()].into_boxed_slice();
-        let mut encrypted_key = cek.to_vec();
+        let mut iv = [0u8; 12];
+        rand_bytes_buf(&mut iv);
+        let mut tag = [0u8; 16];
+        let mut encrypted_key = [0u8; MAX_CEK_LEN + 8];
+        let len = cek.len();
+        encrypted_key[..len].copy_from_slice(cek);
         let ctx = aead::EvpAeadCtx::init(alg, key_bytes);
-        ctx.encrypt(&iv, &[], &mut encrypted_key, &mut tag)?;
+        ctx.encrypt(&iv, &[], &mut encrypted_key[..len], &mut tag)?;
 
         set_header_str(
             headers,
             HeaderParameter::InitializationVector.name(),
-            &base64::url_encode(&iv),
+            &base64::url_encode(iv),
         )?;
         set_header_str(
             headers,
             HeaderParameter::AuthenticationTag.name(),
-            &base64::url_encode(&tag),
+            &base64::url_encode(tag),
         )?;
 
-        Ok(ContentEncryptionKeys::new(cek, encrypted_key))
+        Ok(ContentEncryptionKeys::inline_encrypted(
+            cek,
+            encrypted_key,
+            len,
+        ))
     }
 
     fn pbes2_encrypt(
@@ -728,7 +724,7 @@ impl KeyManagementAlgorithm {
     ) -> Result<ContentEncryptionKeys, JoseError> {
         let password = management_key
             .key_bytes()
-            .ok_or(JoseError::InvalidKey("invalid key type".into()))?;
+            .ok_or_else(|| JoseError::InvalidKey("invalid key type".into()))?;
 
         // Honor caller-provided p2c/p2s headers, otherwise generate defaults.
         let iteration_count = if let Some(count) = Self::pbes2_iteration_count(headers)? {
@@ -767,8 +763,9 @@ impl KeyManagementAlgorithm {
 
         let kek = pbkdf2::pbkdf2_hmac(digest_alg, password, &salt, iteration_count, kek_len)?;
 
-        let encrypted_key = aes::wrap_key(&kek, None, cek)?;
-        Ok(ContentEncryptionKeys::new(cek, encrypted_key))
+        let mut buf = [0u8; MAX_CEK_LEN + 8];
+        let written = aes::wrap_key_into(&kek, None, cek, &mut buf)?;
+        Ok(ContentEncryptionKeys::inline_encrypted(cek, buf, written))
     }
 
     /// ECDH-ES key agreement, optionally followed by AES key wrap of the CEK.
@@ -850,8 +847,9 @@ impl KeyManagementAlgorithm {
                     party_u_info,
                     party_v_info,
                 )?;
-                let encrypted_key = aes::wrap_key(&kek, None, cek)?;
-                Ok(ContentEncryptionKeys::new(cek, encrypted_key))
+                let mut buf = [0u8; MAX_CEK_LEN + 8];
+                let written = aes::wrap_key_into(&kek, None, cek, &mut buf)?;
+                Ok(ContentEncryptionKeys::inline_encrypted(cek, buf, written))
             }
         }
     }
