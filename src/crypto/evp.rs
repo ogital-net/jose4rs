@@ -296,6 +296,7 @@ impl EvpPkey {
         unsafe { EVP_PKEY_bits(self.as_ptr()) }.try_into().unwrap()
     }
 
+    #[cfg(test)]
     pub(crate) fn sign(&self, message: &[u8], digest: digest::Algorithm) -> Box<[u8]> {
         self.try_sign(message, digest)
             .expect("signing with an RSA/EC key should not fail to initialize")
@@ -309,6 +310,7 @@ impl EvpPkey {
         self.sign_internal(message, Some(digest), false)
     }
 
+    #[cfg(test)]
     pub(crate) fn sign_rsa_pss(&self, message: &[u8], digest: digest::Algorithm) -> Box<[u8]> {
         self.try_sign_rsa_pss(message, digest)
             .expect("RSA-PSS signing should not fail to initialize")

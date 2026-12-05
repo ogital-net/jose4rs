@@ -165,19 +165,18 @@ impl OctetSequenceJsonWebKey {
         &self.oct_key
     }
 
-    /// Computes an HMAC over a message using the given digest.
-    ///
-    /// # Errors
-    /// Returns an error if the key is too short for the digest (the JWS layer
-    /// enforces the RFC 7518 minimum up front, so this is defense in depth for
-    /// direct callers).
-    pub fn sign(&self, message: &[u8], digest: DigestAlgorithm) -> Result<Box<[u8]>, JoseError> {
+    #[cfg(test)]
+    pub(crate) fn sign(
+        &self,
+        message: &[u8],
+        digest: DigestAlgorithm,
+    ) -> Result<Box<[u8]>, JoseError> {
         hmac::hmac(digest, &self.oct_key, message)
     }
 
     /// Verifies an HMAC over a message in constant time.
     #[must_use]
-    pub fn verify(&self, message: &[u8], digest: DigestAlgorithm, signature: &[u8]) -> bool {
+    pub(crate) fn verify(&self, message: &[u8], digest: DigestAlgorithm, signature: &[u8]) -> bool {
         // An unusable (e.g. too-short) key can never produce a valid
         // signature, so verification simply fails rather than panicking. The
         // JWS layer enforces the RFC 7518 minimum key length up front, so this

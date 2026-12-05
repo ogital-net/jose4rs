@@ -27,7 +27,24 @@ pub use header_param::HeaderParameter;
 /// stored and shared without dragging the key's lifetime through them. The
 /// trait still carries the lifetime of the algorithm constraints reference,
 /// which is typically `'static`.
-pub trait JsonWebStructure<'a, A> {
+///
+/// This trait is sealed; downstream crates cannot implement it.
+///
+/// ```compile_fail,E0277
+/// use jose4rs::jws::AlgorithmIdentifier;
+/// use jose4rs::jwx::JsonWebStructure;
+///
+/// struct CustomStructure;
+/// impl<'a> JsonWebStructure<'a, AlgorithmIdentifier> for CustomStructure {
+///     fn set_compact_serialization(&mut self, _: &(impl AsRef<[u8]> + ?Sized)) -> Result<(), jose4rs::error::JoseError> { todo!() }
+///     fn set_payload(&mut self, _: impl AsRef<[u8]>) { todo!() }
+///     fn set_header_name(&mut self, _: impl Into<String>, _: impl Into<String>) { todo!() }
+///     fn set_json_header(&mut self, _: impl Into<String>, _: impl AsRef<[u8]>) -> Result<(), jose4rs::error::JoseError> { todo!() }
+///     fn header_name(&self, _: impl AsRef<str>) -> Option<&str> { todo!() }
+///     fn set_algorithm_constraints(&mut self, _: &'a jose4rs::jwa::AlgorithmConstraints<AlgorithmIdentifier>) { todo!() }
+/// }
+/// ```
+pub trait JsonWebStructure<'a, A>: sealed::Sealed {
     /// Parses and replaces the structure's contents from a compact serialization.
     ///
     /// # Errors
@@ -52,17 +69,24 @@ pub trait JsonWebStructure<'a, A> {
         self.header_name(param.name())
     }
 
-    /// Sets an arbitrary header parameter by name.
-    fn set_header_name(&mut self, name: impl Into<String>, value: impl Into<String>) {
-        self.set_header_value(name, simd_json::owned::Value::from(value.into()));
-    }
+    /// Sets an arbitrary header parameter by name to a string value.
+    fn set_header_name(&mut self, name: impl Into<String>, value: impl Into<String>);
 
-    /// Sets an arbitrary header parameter by name to a raw JSON value.
+    /// Sets an arbitrary header parameter by name from a serialized JSON value.
     ///
     /// Unlike [`set_header_name`](Self::set_header_name) -- which always stores
-    /// the value as a JSON string -- this inserts the value as-is, so an object
-    /// (e.g. an embedded `jwk`) or an array stays a structured JSON value.
-    fn set_header_value(&mut self, name: impl Into<String>, value: simd_json::owned::Value);
+    /// the value as a JSON string -- this parses `json` and stores the
+    /// resulting JSON value as-is, so objects (e.g., an embedded `jwk`),
+    /// arrays, booleans, and numbers preserve their JSON types.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JoseError::InvalidJson`] if `json` is not a valid JSON value.
+    fn set_json_header(
+        &mut self,
+        name: impl Into<String>,
+        json: impl AsRef<[u8]>,
+    ) -> Result<(), JoseError>;
 
     /// Returns the value of an arbitrary header parameter by name, if present.
     fn header_name(&self, name: impl AsRef<str>) -> Option<&str>;
@@ -75,10 +99,9 @@ pub trait JsonWebStructure<'a, A> {
     fn set_jwk_header(&mut self, key: &crate::jwk::JsonWebKey) {
         use crate::jwk::OutputControlLevel;
         let json = key.to_json(OutputControlLevel::PublicOnly);
-        // A JWK serialization is always a JSON object.
-        let value =
-            simd_json::to_owned_value(&mut json.into_bytes()).expect("JWK JSON is an object");
-        self.set_header_value(crate::jwx::HeaderParameter::Jwk.name(), value);
+        // A JWK serialization is always a valid JSON object.
+        self.set_json_header(HeaderParameter::Jwk.name(), json)
+            .expect("JWK JSON is a valid JSON object");
     }
 
     /// Sets the `alg` header parameter.
@@ -113,6 +136,10 @@ pub trait JsonWebStructure<'a, A> {
 
     /// Restricts which algorithms this structure will accept.
     fn set_algorithm_constraints(&mut self, algorithm_constraints: &'a AlgorithmConstraints<A>);
+}
+
+pub(crate) mod sealed {
+    pub trait Sealed {}
 }
 
 /// Enforces RFC 7515 Section 4.1.11 / RFC 7516 Section 4.1.11: every name listed in the

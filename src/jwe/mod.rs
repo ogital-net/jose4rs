@@ -621,7 +621,19 @@ impl<'a> JsonWebEncryption<'a> {
             })?;
         ContentEncryptionAlgorithm::try_from(alg)
     }
+    fn set_header_value(&mut self, name: impl Into<String>, value: simd_json::owned::Value) {
+        self.invalidate_encryption();
+        if let Some(ref mut header) = self.header {
+            header.insert(name.into(), value).unwrap();
+        } else {
+            let mut header = simd_json::owned::Value::object();
+            header.insert(name.into(), value).unwrap();
+            self.header = Some(header);
+        }
+    }
 }
+
+impl crate::jwx::sealed::Sealed for JsonWebEncryption<'_> {}
 
 impl<'a> JsonWebStructure<'a, KeyManagementAlgorithm> for JsonWebEncryption<'a> {
     fn set_compact_serialization(
@@ -671,15 +683,19 @@ impl<'a> JsonWebStructure<'a, KeyManagementAlgorithm> for JsonWebEncryption<'a> 
         self.plaintext = Some(BufferRef::new(start, self.buffer.len()));
     }
 
-    fn set_header_value(&mut self, name: impl Into<String>, value: simd_json::owned::Value) {
-        self.invalidate_encryption();
-        if let Some(ref mut header) = self.header {
-            header.insert(name.into(), value).unwrap();
-        } else {
-            let mut header = simd_json::owned::Value::object();
-            header.insert(name.into(), value).unwrap();
-            self.header = Some(header);
-        }
+    fn set_header_name(&mut self, name: impl Into<String>, value: impl Into<String>) {
+        self.set_header_value(name, simd_json::owned::Value::from(value.into()));
+    }
+
+    fn set_json_header(
+        &mut self,
+        name: impl Into<String>,
+        json: impl AsRef<[u8]>,
+    ) -> Result<(), JoseError> {
+        let mut buf = json.as_ref().to_vec();
+        let value = simd_json::to_owned_value(&mut buf).map_err(JoseError::json)?;
+        self.set_header_value(name, value);
+        Ok(())
     }
 
     fn header_name(&self, name: impl AsRef<str>) -> Option<&str> {
@@ -1464,7 +1480,7 @@ mod tests {
             jwe.set_algorithm(KeyManagementAlgorithm::Direct);
             jwe.set_encryption_method(ContentEncryptionAlgorithm::Aes128Gcm);
             jwe.set_payload(b"message");
-            jwe.set_header_value(name, simd_json::OwnedValue::from(false));
+            jwe.set_json_header(name, "false").unwrap();
             assert!(matches!(
                 jwe.encrypt(&key),
                 Err(JoseError::InvalidHeader(message)) if message.contains(name)
@@ -1912,7 +1928,7 @@ mod tests {
         );
 
         // 2) Valid PKCS#1 v1.5 padding, but wrong CEK length (32 bytes instead of 16)
-        let wrong_len_ek = rsa_key.encrypt_pcks1_1_5(&[0x42; 32]);
+        let wrong_len_ek = rsa_key.encrypt_pkcs1_1_5(&[0x42; 32]);
         let wrong_len_b64 = String::from_utf8(base64::url_encode(&wrong_len_ek).into_vec()).unwrap();
         let wrong_len_token = format!(
             "{}.{}.{}.{}.{}",

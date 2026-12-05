@@ -62,12 +62,11 @@ impl JwksFetcher for ReqwestFetcher {
             .bytes()
             .map_err(|e| JoseError::JwksFetch(e.to_string()))?
             .to_vec();
-        Ok(FetchResponse {
-            body,
-            cache_control,
-            expires,
-            age,
-        })
+        let mut response = FetchResponse::new(body);
+        response.cache_control = cache_control;
+        response.expires = expires;
+        response.age = age;
+        Ok(response)
     }
 }
 

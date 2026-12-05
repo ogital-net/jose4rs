@@ -42,6 +42,7 @@ pub(crate) fn hmac_buf<'a>(
     Ok(&buf[..out_len as usize])
 }
 
+#[cfg(test)]
 pub(crate) fn hmac(md: digest::Algorithm, key: &[u8], data: &[u8]) -> Result<Box<[u8]>, JoseError> {
     let mut buf = [0u8; digest::MAX_OUTPUT_LEN];
     let hash = hmac_buf(md, key, data, &mut buf)?;

@@ -53,7 +53,11 @@ pub type FetchFuture<'a> = std::pin::Pin<
 ///             let age = resp.headers().get("age").and_then(|v| v.to_str().ok())
 ///                 .and_then(|v| v.parse().ok()).map(std::time::Duration::from_secs);
 ///             let body = resp.bytes().await.map_err(|e| JoseError::JwksFetch(e.to_string()))?.to_vec();
-///             Ok(FetchResponse { body, cache_control, expires, age })
+///             let mut response = FetchResponse::new(body);
+///             response.cache_control = cache_control;
+///             response.expires = expires;
+///             response.age = age;
+///             Ok(response)
 ///         })
 ///     }
 /// }

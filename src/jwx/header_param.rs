@@ -1,5 +1,6 @@
 /// Represents the header parameter names as defined in various RFCs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum HeaderParameter {
     /// `alg` -- the algorithm used to secure the JWS or JWE (RFC 7515/7516).
     Algorithm,

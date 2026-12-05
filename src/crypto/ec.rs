@@ -321,6 +321,7 @@ impl<'a> EcKeyRef<'a> {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn sign_concatenated(
         &self,
         message: &[u8],

@@ -363,27 +363,21 @@ impl EcJsonWebKey {
         "EC"
     }
 
-    /// Signs a message with ECDSA using the given digest, producing the JWS
-    /// raw (concatenated `r || s`) signature form.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the underlying key is not an EC key (only possible if it was
-    /// constructed from a non-EC document).
+    #[cfg(test)]
     #[must_use]
-    pub fn sign(&self, message: &[u8], digest_alg: DigestAlgorithm) -> Box<[u8]> {
+    pub(crate) fn sign(&self, message: &[u8], digest_alg: DigestAlgorithm) -> Box<[u8]> {
         let ec = self.evp_pkey.ec().unwrap();
         ec.sign_concatenated(message, digest_alg)
     }
 
     /// Verifies an ECDSA signature (JWS raw `r || s` form) over a message.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the underlying key is not an EC key (only possible if it was
-    /// constructed from a non-EC document).
     #[must_use]
-    pub fn verify(&self, message: &[u8], digest_alg: DigestAlgorithm, signature: &[u8]) -> bool {
+    pub(crate) fn verify(
+        &self,
+        message: &[u8],
+        digest_alg: DigestAlgorithm,
+        signature: &[u8],
+    ) -> bool {
         let expected_len = match digest_alg {
             DigestAlgorithm::Sha256 => 64,
             DigestAlgorithm::Sha384 => 96,

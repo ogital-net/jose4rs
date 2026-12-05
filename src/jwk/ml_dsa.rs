@@ -25,6 +25,7 @@ use crate::{
 
 /// The ML-DSA parameter sets defined by FIPS 204, in ascending strength order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum MlDsaParameterSet {
     /// ML-DSA-44 (security category 2). Public key: 1312 bytes. Signature: 2420 bytes.
     MlDsa44,

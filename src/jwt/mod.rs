@@ -346,7 +346,7 @@ impl JwtClaims {
     ///
     /// # Panics
     ///
-    /// Panics if the given time is before the Unix epoch.
+    /// Panics if the timestamp in whole seconds exceeds the `i64` range.
     pub fn set_expiration_time(&mut self, exp: SystemTime) {
         self.inner
             .as_owned_mut()
@@ -373,7 +373,7 @@ impl JwtClaims {
     ///
     /// # Panics
     ///
-    /// Panics if the given time is before the Unix epoch.
+    /// Panics if the timestamp in whole seconds exceeds the `i64` range.
     pub fn set_not_before(&mut self, nbf: SystemTime) {
         self.inner
             .as_owned_mut()
@@ -400,7 +400,7 @@ impl JwtClaims {
     ///
     /// # Panics
     ///
-    /// Panics if the given time is before the Unix epoch.
+    /// Panics if the timestamp in whole seconds exceeds the `i64` range.
     pub fn set_issued_at(&mut self, iat: SystemTime) {
         self.inner
             .as_owned_mut()
@@ -871,13 +871,29 @@ impl Clone for JwtClaims {
 
 #[inline]
 fn timestamp(st: SystemTime) -> i64 {
-    i64::try_from(st.duration_since(UNIX_EPOCH).unwrap().as_secs())
-        .expect("timestamp exceeds i64::MAX seconds")
+    match st.duration_since(UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_secs()).expect("timestamp exceeds i64::MAX seconds"),
+        Err(err) => i64::try_from(-i128::from(err.duration().as_secs()))
+            .expect("timestamp precedes i64::MIN seconds"),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_pre_epoch_time_setters_round_trip() {
+        let mut claims = JwtClaims::new();
+        let pre = UNIX_EPOCH - Duration::from_secs(42);
+        claims.set_expiration_time(pre);
+        claims.set_not_before(pre);
+        claims.set_issued_at(pre);
+        assert_eq!(claims.expiration_time(), Some(pre));
+        assert_eq!(claims.not_before(), Some(pre));
+        assert_eq!(claims.issued_at(), Some(pre));
+        assert_eq!(claims.integer_claim("exp").unwrap(), Some(-42));
+    }
 
     #[test]
     fn test_new_claims() {

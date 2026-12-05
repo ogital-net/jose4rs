@@ -225,7 +225,7 @@ impl fmt::Display for ErrorCode {
 /// (library-defined *and* consumer-defined) that describe why the JWT
 /// failed. Multiple codes are accumulated when several checks fail in the
 /// same pass.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InvalidJwtError {
     message: String,
     error_codes: Vec<ErrorCode>,

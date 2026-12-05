@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use crate::{
     base64,
     crypto::{
-        BigNum, DigestAlgorithm, EvpPkey, EvpPkeyType, Rsa, RsaPadding, RsaParam, X509Cert,
+        BigNum, DigestAlgorithm, EvpPkey, EvpPkeyType, Rsa, RsaParam, X509Cert,
         mem::{Zeroizing, ZeroizingVec, cleanse},
     },
     error::JoseError,
@@ -402,27 +402,21 @@ impl RsaJsonWebKey {
         self.evp_pkey.key_size_bits()
     }
 
-    /// Signs a message with RSASSA-PKCS1-v1_5 using the given digest.
+    #[cfg(test)]
     #[must_use]
-    pub fn sign(&self, message: &[u8], digest: DigestAlgorithm) -> Box<[u8]> {
+    pub(crate) fn sign(&self, message: &[u8], digest: DigestAlgorithm) -> Box<[u8]> {
         self.evp_pkey.sign(message, digest)
-    }
-
-    /// Signs a message with RSASSA-PSS using the given digest.
-    #[must_use]
-    pub fn sign_rsa_pss(&self, message: &[u8], digest: DigestAlgorithm) -> Box<[u8]> {
-        self.evp_pkey.sign_rsa_pss(message, digest)
     }
 
     /// Verifies an RSASSA-PKCS1-v1_5 signature over a message.
     #[must_use]
-    pub fn verify(&self, message: &[u8], digest: DigestAlgorithm, signature: &[u8]) -> bool {
+    pub(crate) fn verify(&self, message: &[u8], digest: DigestAlgorithm, signature: &[u8]) -> bool {
         self.evp_pkey.verify(message, digest, signature)
     }
 
     /// Verifies an RSASSA-PSS signature over a message.
     #[must_use]
-    pub fn verify_rsa_pss(
+    pub(crate) fn verify_rsa_pss(
         &self,
         message: &[u8],
         digest: DigestAlgorithm,
@@ -431,50 +425,16 @@ impl RsaJsonWebKey {
         self.evp_pkey.verify_rsa_pss(message, digest, signature)
     }
 
-    /// Encrypts with RSAES-PKCS1-v1_5 (JWE `RSA1_5` key management).
-    ///
-    /// # Panics
-    /// Panics if the key or plaintext is unsuitable for the requested encryption.
+    #[cfg(test)]
     #[must_use]
-    pub fn encrypt_pcks1_1_5(&self, plaintext: &[u8]) -> Box<[u8]> {
+    pub(crate) fn encrypt_pkcs1_1_5(&self, plaintext: &[u8]) -> Box<[u8]> {
         self.evp_pkey
-            .rsa_encrypt(RsaPadding::Pkcs1, DigestAlgorithm::Sha1, plaintext)
+            .rsa_encrypt(
+                crate::crypto::RsaPadding::Pkcs1,
+                DigestAlgorithm::Sha1,
+                plaintext,
+            )
             .expect("RSA encryption failed")
-    }
-
-    /// Decrypts with RSAES-PKCS1-v1_5 (JWE `RSA1_5` key management).
-    ///
-    /// # Errors
-    /// Returns an error if the ciphertext is malformed or padding is invalid.
-    pub fn decrypt_pcks1_1_5(&self, plaintext: &[u8]) -> Result<Box<[u8]>, JoseError> {
-        self.evp_pkey
-            .rsa_decrypt(RsaPadding::Pkcs1, DigestAlgorithm::Sha1, plaintext)
-            .map(|out| Box::from(out.as_slice()))
-    }
-
-    /// Encrypts with RSAES-OAEP using the given digest (JWE `RSA-OAEP*` key management).
-    ///
-    /// # Panics
-    /// Panics if the key or plaintext is unsuitable for the requested encryption.
-    #[must_use]
-    pub fn encrypt_oaep(&self, plaintext: &[u8], digest_alg: DigestAlgorithm) -> Box<[u8]> {
-        self.evp_pkey
-            .rsa_encrypt(RsaPadding::Pkcs1Oaep, digest_alg, plaintext)
-            .expect("RSA encryption failed")
-    }
-
-    /// Decrypts with RSAES-OAEP using the given digest (JWE `RSA-OAEP*` key management).
-    ///
-    /// # Errors
-    /// Returns an error if the ciphertext is malformed or OAEP padding is invalid.
-    pub fn decrypt_oaep(
-        &self,
-        plaintext: &[u8],
-        digest_alg: DigestAlgorithm,
-    ) -> Result<Box<[u8]>, JoseError> {
-        self.evp_pkey
-            .rsa_decrypt(RsaPadding::Pkcs1Oaep, digest_alg, plaintext)
-            .map(|out| Box::from(out.as_slice()))
     }
 
     pub(super) fn from_map(value: &impl GetStr) -> Result<Self, JoseError> {

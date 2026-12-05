@@ -932,6 +932,21 @@ impl<'a> JsonWebSignature<'a> {
         self.signature = None;
     }
 
+    fn set_header_value(&mut self, name: impl Into<String>, value: simd_json::owned::Value) {
+        let name = name.into();
+        if name == "b64" {
+            self.payload_is_b64 = value.as_bool().unwrap_or(true);
+        }
+        if let Some(ref mut header) = self.header {
+            header.insert(name, value).unwrap();
+        } else {
+            let mut header = simd_json::owned::Value::object();
+            header.insert(name, value).unwrap();
+            self.header = Some(header);
+        }
+        self.invalidate_signature();
+    }
+
     /// Builds the signing input for a `b64=false` JWS:
     /// `BASE64URL(protected) || '.' || <raw payload>`.
     ///
@@ -1350,6 +1365,8 @@ fn validate_key_for_alg(key: &JsonWebKey, alg: AlgorithmIdentifier) -> Result<()
     }
 }
 
+impl crate::jwx::sealed::Sealed for JsonWebSignature<'_> {}
+
 impl<'a> JsonWebStructure<'a, AlgorithmIdentifier> for JsonWebSignature<'a> {
     fn set_compact_serialization(
         &mut self,
@@ -1409,19 +1426,19 @@ impl<'a> JsonWebStructure<'a, AlgorithmIdentifier> for JsonWebSignature<'a> {
         self.detached_payload = None;
     }
 
-    fn set_header_value(&mut self, name: impl Into<String>, value: simd_json::owned::Value) {
-        let name = name.into();
-        if name == "b64" {
-            self.payload_is_b64 = value.as_bool().unwrap_or(true);
-        }
-        if let Some(ref mut header) = self.header {
-            header.insert(name, value).unwrap();
-        } else {
-            let mut header = simd_json::owned::Value::object();
-            header.insert(name, value).unwrap();
-            self.header = Some(header);
-        }
-        self.invalidate_signature();
+    fn set_header_name(&mut self, name: impl Into<String>, value: impl Into<String>) {
+        self.set_header_value(name, simd_json::owned::Value::from(value.into()));
+    }
+
+    fn set_json_header(
+        &mut self,
+        name: impl Into<String>,
+        json: impl AsRef<[u8]>,
+    ) -> Result<(), JoseError> {
+        let mut buf = json.as_ref().to_vec();
+        let value = simd_json::to_owned_value(&mut buf).map_err(JoseError::json)?;
+        self.set_header_value(name, value);
+        Ok(())
     }
 
     fn header_name(&self, name: impl AsRef<str>) -> Option<&str> {
@@ -1795,7 +1812,7 @@ mod tests {
         let compact = signer.compact_serialization(&key).unwrap();
         let mut parsed = JsonWebSignature::from_compact_serialization(&compact).unwrap();
 
-        parsed.set_header_value("typ", "example+jws".into());
+        parsed.set_header_name("typ", "example+jws");
         assert!(parsed.signature.is_none());
         assert!(parsed.verification_input.is_none());
         assert_eq!(parsed.unverified_payload().unwrap(), b"message");
@@ -1914,14 +1931,14 @@ mod tests {
     }
 
     #[test]
-    fn test_set_header_value_b64_stays_in_sync_and_requires_crit() {
+    fn test_set_json_header_b64_stays_in_sync_and_requires_crit() {
         let key = JsonWebKeyGenerator::for_signature(AlgorithmIdentifier::HmacSha256)
             .generate()
             .unwrap();
         let mut jws = JsonWebSignature::new();
         jws.set_payload(b"hello");
         jws.set_algorithm(AlgorithmIdentifier::HmacSha256);
-        jws.set_header_value("b64", simd_json::owned::Value::from(false));
+        jws.set_json_header("b64", "false").unwrap();
         assert!(!jws.is_payload_base64url_encoded());
         assert!(matches!(
             jws.compact_serialization(&key),

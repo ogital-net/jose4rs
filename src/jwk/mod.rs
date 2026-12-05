@@ -61,6 +61,7 @@ pub use set::JsonWebKeySet;
 /// preserved so newly registered and collision-resistant algorithm names can
 /// round-trip without requiring a jose4rs release first.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum JwkAlgorithm {
     /// A JWS signature or MAC algorithm.
     Jws(AlgorithmIdentifier),
@@ -191,6 +192,7 @@ pub enum OutputControlLevel {
 /// An enum over the supported key types (`kty`): RSA, elliptic curve (EC),
 /// octet key pair (OKP), symmetric (oct), and ML-DSA (AKP, RFC 9964).
 /// Parse with [`JsonWebKey::from_json`] or [`JsonWebKey::from_pem`].
+#[non_exhaustive]
 #[derive(Clone)]
 pub enum JsonWebKey {
     /// An elliptic-curve key (`kty: "EC"`).
@@ -838,6 +840,7 @@ impl JsonWebKey {
     }
 }
 
+#[non_exhaustive]
 /// The elliptic curve of an Octet Key Pair (OKP) JWK to generate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OkpCurve {

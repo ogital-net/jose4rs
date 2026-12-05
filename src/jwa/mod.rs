@@ -30,7 +30,7 @@ pub static BLOCK_NONE: LazyLock<AlgorithmConstraints<AlgorithmIdentifier>> =
 /// Constraints guard against algorithm-substitution attacks by letting the
 /// caller restrict which algorithms a given operation will accept. See
 /// [`ConstraintType`] for the two modes.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct AlgorithmConstraints<A> {
     constraint_type: ConstraintType,
     algorithms: Box<[A]>,
